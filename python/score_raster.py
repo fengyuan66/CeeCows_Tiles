@@ -16,21 +16,18 @@ import sys
 
 import joblib
 import numpy as np
-import pandas as pd
 
-# Reuse cleaning rules
 from gee_raster_export import RASTER_BAND_NAMES
+from raster_feature_prep import (
+    add_combo_numpy,
+    apply_sentinels_arrays,
+    one_hot_lc_arrays,
+)
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 DEFAULT_MODEL = SCRIPT_DIR / "outputs" / "random_forest_model.joblib"
 DEFAULT_COLS = SCRIPT_DIR / "outputs" / "feature_columns.json"
 DEFAULT_OUT = SCRIPT_DIR / "outputs" / "raster_results"
-
-NO_DATA_SENTINELS = {-9999, -9999.0}
-DISTANCE_SENTINEL = 99999
-DISTANCE_SENTINEL_MAX_M = 7500
-
-COMBO_CLIP_LOW, COMBO_CLIP_HIGH = -5.0, 5.0
 
 
 def _band_dict_from_chunk(
@@ -43,59 +40,6 @@ def _band_dict_from_chunk(
     for i, name in enumerate(names):
         if i < flat.shape[0]:
             out[name] = flat[i].astype(np.float64)
-    return out
-
-
-def _apply_sentinels(d: dict[str, np.ndarray]) -> None:
-    for col in list(d.keys()):
-        a = d[col]
-        if not np.issubdtype(a.dtype, np.floating):
-            a = a.astype(np.float64)
-            d[col] = a
-        for s in NO_DATA_SENTINELS:
-            a[np.isclose(a, float(s))] = np.nan
-    for col in ("dist_perm_water_m", "dist_seasonal_water_m"):
-        if col not in d:
-            continue
-        a = d[col]
-        a[np.isclose(a, float(DISTANCE_SENTINEL))] = DISTANCE_SENTINEL_MAX_M
-
-
-def _add_combo_numpy(d: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-    o = {}
-    if "bsi_med" in d and "slope_mean" in d:
-        o["bare_flat"] = d["bsi_med"] * (1.0 / (d["slope_mean"] + 1.0))
-    if "low_ndvi_frac" in d and "water_persist" in d:
-        o["open_wet"] = d["low_ndvi_frac"] * d["water_persist"]
-    if "lc_grass_frac" in d and "low_ndvi_frac" in d:
-        o["grass_open"] = d["lc_grass_frac"] * d["low_ndvi_frac"]
-    if "bsi_med" in d and "dist_seasonal_water_m" in d:
-        o["bare_near_water"] = d["bsi_med"] / (d["dist_seasonal_water_m"] + 1.0)
-    if "ndvi_med" in d and "dist_seasonal_water_m" in d:
-        o["veg_near_water"] = d["ndvi_med"] / (d["dist_seasonal_water_m"] + 1.0)
-    if "slope_mean" in d and "dist_seasonal_water_m" in d:
-        o["flat_near_water"] = (1.0 / (d["slope_mean"] + 1.0)) * (1.0 / (d["dist_seasonal_water_m"] + 1.0))
-    for k, v in o.items():
-        o[k] = np.clip(v, COMBO_CLIP_LOW, COMBO_CLIP_HIGH)
-    return o
-
-
-def _one_hot_lc(
-    lc: np.ndarray,
-    lc_spec: dict,
-) -> dict[str, np.ndarray]:
-    out = {}
-    cols = lc_spec.get("columns", [])
-    prefix = lc_spec.get("prefix", "lc_mode")
-    valid = np.isfinite(lc)
-    lc_round = np.round(lc).astype(np.int64)
-    for col in cols:
-        suffix = col.replace(prefix + "_", "")
-        try:
-            cat = int(round(float(suffix)))
-        except ValueError:
-            cat = int(suffix)
-        out[col] = (valid & (lc_round == cat)).astype(np.float64)
     return out
 
 
@@ -140,9 +84,9 @@ def score_raster(
         desc = [src.descriptions[i] for i in range(1, count + 1)]
         names: list[str] = []
         for i in range(count):
-            d = desc[i]
-            if d and str(d).strip():
-                names.append(str(d).strip())
+            dn = desc[i]
+            if dn and str(dn).strip():
+                names.append(str(dn).strip())
             elif i < len(RASTER_BAND_NAMES):
                 names.append(RASTER_BAND_NAMES[i])
             else:
@@ -166,11 +110,11 @@ def score_raster(
                 h = min(chunk_rows, height - row0)
                 data = src.read(indexes=list(range(1, count + 1)), window=Window(0, row0, width, h))
                 bd = _band_dict_from_chunk(data, names)
-                _apply_sentinels(bd)
-                bd.update(_add_combo_numpy(bd))
+                apply_sentinels_arrays(bd)
+                bd.update(add_combo_numpy(bd))
 
                 if lc_spec is not None and "lc_mode" in bd:
-                    bd.update(_one_hot_lc(bd["lc_mode"], lc_spec))
+                    bd.update(one_hot_lc_arrays(bd["lc_mode"], lc_spec))
 
                 n_pix = h * width
                 n_feat = len(feature_cols)
@@ -202,7 +146,6 @@ def score_raster(
                 dst_p.write(probs.reshape(h, width).astype(np.float32), 1, window=Window(0, row0, width, h))
                 dst_m.write(pred.reshape(h, width), 1, window=Window(0, row0, width, h))
 
-    # Candidates: subsample pixels with p >= thr
     cand_list: list[dict] = []
     st = max(1, candidate_stride)
     with rasterio.open(p_out) as src_p:
@@ -243,6 +186,7 @@ def score_raster(
         "height": height,
         "crs": str(crs) if crs else None,
         "candidate_count": len(fc["features"]),
+        "n_feature_bands": len(RASTER_BAND_NAMES),
     }
     (out_dir / "raster_score_meta.json").write_text(json.dumps(meta, indent=2))
     return {"ok": True, "out_dir": str(out_dir), "p_camp": str(p_out), "meta": meta}

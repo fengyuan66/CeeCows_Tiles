@@ -25,7 +25,7 @@
 </head>
 <body>
   <h1>Raster scan — focal feature GeoTIFF + per-pixel score</h1>
-  <p class="hint">Draw an AOI polygon. Earth Engine exports one multi-band GeoTIFF (same statistics as the CSV scan, via focal kernels), then the server scores every pixel. <a href="/">Home</a> · <a href="/country_scan">Country scan</a></p>
+  <p class="hint">Draw an AOI polygon. Earth Engine exports one multi-band GeoTIFF (full feature stack matching <code>03_scan_aoi.js</code> / <code>02_train_model.FEATURE_COLS</code>), then the server scores every pixel. <a href="/">Home</a> · <a href="/country_scan">Country scan</a></p>
 
   <label>Earth Engine project ID</label>
   <input type="text" id="project_id" placeholder="your-gcp-project-id" />
@@ -35,11 +35,25 @@
   <input type="number" id="scale_m" value="30" min="10" max="100" step="5" />
   <p class="hint">30 m is faster and smaller; 10 m is closer to Sentinel-2 sampling.</p>
 
-  <p>Use the polygon tool on the map, then start the job.</p>
+  <p>Use the polygon tool on the map, then start the job. After it finishes, <strong>click the map</strong> inside the AOI for SHAP (samples <code>feature_stack.tif</code> at that pixel).</p>
   <div id="map"></div>
   <button type="button" id="btn_run" disabled>Run raster export + score</button>
   <div id="log" class="log" style="display:none;"></div>
   <div id="links" class="links"></div>
+
+  <div id="shap_panel" style="display:none; margin-top:16px; border:1px solid #ddd; border-radius:6px; padding:14px; background:#fafafa; max-width:560px;">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+      <strong id="shap_title">SHAP at pixel</strong>
+      <button type="button" onclick="document.getElementById('shap_panel').style.display='none'" style="background:none;border:none;font-size:1.1rem;cursor:pointer;color:#888;">✕</button>
+    </div>
+    <div id="shap_loading" style="font-size:0.9rem;color:#888;">Computing…</div>
+    <div id="shap_content" style="display:none;">
+      <p id="shap_prob" style="margin:4px 0 10px; font-size:0.9rem;"></p>
+      <p style="font-size:0.8rem;color:#666;margin:0 0 6px;">Bar length = push toward camp (red) vs away (blue)</p>
+      <div id="shap_bars"></div>
+    </div>
+    <div id="shap_error" style="display:none; color:#c00; font-size:0.9rem;"></div>
+  </div>
 
   <script>
     const southSudan = [8.0, 30.0];
@@ -65,17 +79,90 @@
       document.getElementById('btn_run').disabled = true;
     });
 
+    var rasterJobDir = null;
     let rasterLayer = null;
+
+    function showShapRaster(latlng) {
+      if (!rasterJobDir) {
+        alert('Run a raster job first and wait until it completes.');
+        return;
+      }
+      var panel = document.getElementById('shap_panel');
+      var loading = document.getElementById('shap_loading');
+      var content = document.getElementById('shap_content');
+      var errEl = document.getElementById('shap_error');
+      var barsEl = document.getElementById('shap_bars');
+      var titleEl = document.getElementById('shap_title');
+      var probEl = document.getElementById('shap_prob');
+      panel.style.display = 'block';
+      loading.style.display = 'block';
+      content.style.display = 'none';
+      errEl.style.display = 'none';
+      titleEl.textContent = 'SHAP @ ' + latlng.lat.toFixed(5) + ', ' + latlng.lng.toFixed(5);
+      fetch('/raster_scan/explain_pixel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lon: latlng.lng, lat: latlng.lat, job_dir: rasterJobDir })
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          loading.style.display = 'none';
+          if (!data.ok) {
+            errEl.textContent = data.error || 'Explain failed';
+            errEl.style.display = 'block';
+            return;
+          }
+          probEl.innerHTML = 'Model p(camp) = <strong>' + data.p_camp.toFixed(3) + '</strong>';
+          barsEl.innerHTML = '';
+          var top = (data.contributions || []).slice(0, 15);
+          var maxAbs = Math.max.apply(null, top.map(function (c) { return Math.abs(c.shap); }).concat([0.001]));
+          top.forEach(function (c) {
+            var isPos = c.shap >= 0;
+            var pct = Math.round(Math.abs(c.shap) / maxAbs * 100);
+            var row = document.createElement('div');
+            row.style.cssText = 'display:flex;align-items:center;margin-bottom:4px;gap:6px;';
+            var name = document.createElement('span');
+            name.textContent = c.feature;
+            name.style.cssText = 'width:190px;font-size:11px;text-align:right;flex-shrink:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+            var track = document.createElement('div');
+            track.style.cssText = 'flex:1;background:#eee;border-radius:3px;height:14px;position:relative;';
+            var bar = document.createElement('div');
+            bar.style.cssText = 'height:100%;width:' + pct + '%;background:' + (isPos ? '#c44' : '#26a') + ';border-radius:3px;';
+            track.appendChild(bar);
+            var val = document.createElement('span');
+            val.textContent = (isPos ? '+' : '') + c.shap.toFixed(3);
+            val.style.cssText = 'width:52px;font-size:11px;color:' + (isPos ? '#c44' : '#26a') + ';flex-shrink:0;';
+            row.appendChild(name);
+            row.appendChild(track);
+            row.appendChild(val);
+            barsEl.appendChild(row);
+          });
+          content.style.display = 'block';
+        })
+        .catch(function (e) {
+          loading.style.display = 'none';
+          errEl.textContent = 'Request failed: ' + e.message;
+          errEl.style.display = 'block';
+        });
+    }
+
+    map.on('click', function (e) {
+      showShapRaster(e.latlng);
+    });
+
     function showPcampLayer(jobDir) {
       const url = '/download?path=' + encodeURIComponent(jobDir + '/p_camp.tif');
       fetch(url)
         .then(function (r) { return r.arrayBuffer(); })
         .then(function (buffer) {
-          return parseGeoraster(buffer);
+          var pg = typeof parseGeoraster !== 'undefined' ? parseGeoraster : (window.georaster && window.georaster.default);
+          if (!pg) throw new Error('georaster not loaded');
+          return pg(buffer);
         })
         .then(function (georaster) {
           if (rasterLayer) map.removeLayer(rasterLayer);
-          rasterLayer = new GeoRasterLayer({
+          var GRL = typeof GeoRasterLayer !== 'undefined' ? GeoRasterLayer : window.GeoRasterLayer;
+          rasterLayer = new GRL({
             georaster: georaster,
             opacity: 0.75,
             resolution: 256,
@@ -111,11 +198,14 @@
             logEl.textContent = (data.log || []).join('\n');
             if (data.status === 'done' || data.status === 'error') {
               clearInterval(t);
+              document.getElementById('btn_run').disabled = false;
               if (data.status === 'error') {
                 logEl.textContent += '\n' + (data.error || '');
               }
               var res = data.result || {};
+              rasterJobDir = null;
               if (res.ok && res.artifacts && res.artifacts.p_camp) {
+                rasterJobDir = res.job_dir || null;
                 var links = document.getElementById('links');
                 links.innerHTML = '<a href="/download?path=' + encodeURIComponent(res.artifacts.p_camp) + '">p_camp.tif</a> ' +
                   '<a href="/download?path=' + encodeURIComponent(res.artifacts.candidates_geojson) + '">candidates.geojson</a> ' +

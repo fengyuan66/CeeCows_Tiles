@@ -577,10 +577,10 @@ def explain():
     Returns: { "ok": true, "p_camp": float, "contributions": [{"feature": str, "shap": float}, ...] }
     """
     try:
-        import shap
         import numpy as np
-    except ImportError:
-        return jsonify({"ok": False, "error": "shap not installed. Run: pip install shap"}), 500
+        from explain_shap import compute_tree_shap
+    except ImportError as e:
+        return jsonify({"ok": False, "error": f"Missing dependency: {e}"}), 500
 
     data = request.get_json(force=True, silent=True) or {}
     features_in = data.get("features")
@@ -597,36 +597,73 @@ def explain():
     try:
         bundle = joblib.load(model_path)
         model = bundle["model"]
+        scaler = bundle.get("scaler")
         feature_cols = json.loads(cols_path.read_text())
 
         row = [float(features_in.get(c, 0.0)) for c in feature_cols]
         X = np.array([row])
+        if scaler is not None:
+            X = scaler.transform(X)
 
-        explainer = shap.TreeExplainer(model)
-        shap_vals = explainer.shap_values(X)
-        # Newer shap returns Explanation object; older returns list/array
-        if hasattr(shap_vals, "values"):
-            # shap.Explanation: shape (n_samples, n_features, n_classes) or (n_samples, n_features)
-            arr = np.array(shap_vals.values)
-            if arr.ndim == 3:
-                sv = arr[0, :, 1]   # row 0, all features, class=1 (camp)
-            else:
-                sv = arr[0]
-        elif isinstance(shap_vals, list) and len(shap_vals) == 2:
-            sv = np.array(shap_vals[1][0])  # class=1 row 0
-        else:
-            sv = np.array(shap_vals[0])
-
-        sv = np.ravel(sv).astype(float)
-        p_camp = float(model.predict_proba(X)[0][1])
-
-        contributions = sorted(
-            [{"feature": feature_cols[i], "shap": float(sv[i])} for i in range(len(feature_cols))],
-            key=lambda x: abs(x["shap"]),
-            reverse=True,
-        )
+        p_camp, contributions = compute_tree_shap(model, X, feature_cols)
 
         return jsonify({"ok": True, "p_camp": p_camp, "contributions": contributions})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+@app.route("/raster_scan/explain_pixel", methods=["POST"])
+def raster_scan_explain_pixel():
+    """
+    SHAP at a lon/lat by sampling feature_stack.tif from a completed raster job.
+    JSON: { "lon": float, "lat": float, "job_dir": "outputs/raster_scan/<uuid>" }
+    """
+    try:
+        import numpy as np
+        from gee_raster_export import RASTER_BAND_NAMES
+        from explain_shap import compute_tree_shap
+        from raster_feature_prep import (
+            build_features_for_model,
+            load_feature_cols,
+            load_model_bundle,
+            sample_geotiff_bands,
+        )
+    except ImportError as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        lon = float(data["lon"])
+        lat = float(data["lat"])
+    except (KeyError, TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Missing or invalid lon, lat"}), 400
+    job_dir_str = (data.get("job_dir") or "").strip().replace("\\", "/")
+    if not job_dir_str:
+        return jsonify({"ok": False, "error": "Missing job_dir"}), 400
+
+    tif_path = (SCRIPT_DIR / job_dir_str / "feature_stack.tif").resolve()
+    try:
+        tif_path.relative_to(SCRIPT_DIR)
+    except ValueError:
+        return jsonify({"ok": False, "error": "Invalid job_dir path"}), 403
+    if not tif_path.is_file():
+        return jsonify({"ok": False, "error": f"feature_stack.tif not found under {job_dir_str}"}), 400
+
+    model_path = OUTPUTS_DIR / "random_forest_model.joblib"
+    cols_path = OUTPUTS_DIR / "feature_columns.json"
+    if not model_path.is_file() or not cols_path.is_file():
+        return jsonify({"ok": False, "error": "Train the model first."}), 400
+
+    try:
+        base = sample_geotiff_bands(tif_path, lon, lat, RASTER_BAND_NAMES)
+        bundle = load_model_bundle(model_path)
+        feature_cols = load_feature_cols(cols_path)
+        X, _ = build_features_for_model(base, feature_cols, bundle)
+        scaler = bundle.get("scaler")
+        if scaler is not None:
+            X = scaler.transform(X)
+        p_camp, contributions = compute_tree_shap(bundle["model"], X, feature_cols)
+        return jsonify({"ok": True, "p_camp": p_camp, "contributions": contributions, "lon": lon, "lat": lat})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 

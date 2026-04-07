@@ -1,9 +1,8 @@
 """
-Focal raster export for camp feature stack (matches country_scan/gee_scan_tile.py logic).
-Builds one multi-band ee.Image — each band equals the buffered statistic you would get from
-reduceRegions at that pixel — then Export.image.toDrive as GeoTIFF.
+Focal raster export for camp feature stack — full parity with gee/03_scan_aoi.js (all bands).
+Each band is the raster equivalent of reduceRegions with circular buffers (focal_* / neighborhood).
 
-Used by Flask raster scan and can be run standalone for testing.
+Export: GeoTIFF to Drive. Dates and radii match 03_scan_aoi.js.
 """
 from __future__ import annotations
 
@@ -11,20 +10,21 @@ import uuid
 
 import ee
 
-# Match gee_scan_tile.py / current production scan
-SCAN_START = "2023-01-01"
-SCAN_END = "2024-12-31"
+# Match gee/03_scan_aoi.js
+SCAN_START = "2024-04-25"
+SCAN_END = "2024-12-30"
 S2_CLOUD_THRESH = 30
 LOW_NDVI_THRESH = 0.2
 WETNESS_THRESH = 0
 SCALE_S1 = 10
+RADIUS_40 = 40
 RADIUS_75 = 75
 RADIUS_150 = 150
 RADIUS_300 = 300
 RADIUS_100 = 100
 NO_DATA = -9999
 
-# Band order in exported GeoTIFF (must match score_raster.py)
+# Band order = 03_scan_aoi.js exportColumns (excluding grid_id, lon, lat)
 RASTER_BAND_NAMES = [
     "ndvi_med",
     "ndre_med",
@@ -39,12 +39,25 @@ RASTER_BAND_NAMES = [
     "nbr2_med",
     "ndvi_med_75",
     "bsi_med_75",
+    "nbr2_med_75",
+    "nbr2_med_40",
+    "bsi_med_40",
     "ndvi_med_300",
     "ndvi_300_minus_150",
+    "ndvi_150_minus_75",
     "bsi_75_minus_150",
+    "bsi_75_minus_40",
+    "bsi_150_minus_40",
+    "nbr2_75_minus_40",
+    "nbr2_150_minus_75",
+    "nbr2_150_minus_40",
     "s1_vv_med_150m",
     "s1_vh_med_150m",
     "s1_vv_vh_ratio_150m",
+    "s1_vv_med_40m",
+    "s1_vh_med_40m",
+    "s1_vv_vh_ratio_40m",
+    "dist_perm_water_m",
     "dist_seasonal_water_m",
     "water_persist",
     "elev_mean",
@@ -106,8 +119,7 @@ def _get_wetness_freq(start, end):
 
 def build_feature_raster(aoi_geom: ee.Geometry) -> ee.Image:
     """
-    Multi-band image aligned with gee_scan_tile CSV columns (no lon/lat/grid_id).
-    Values use NO_DATA (-9999) where inputs are missing (e.g. SAR gaps).
+    Multi-band image: same columns as 03_scan_aoi CSV (minus lon/lat/grid_id).
     """
     aoi_geom = ee.Geometry(aoi_geom)
     k150 = ee.Kernel.circle(RADIUS_150, "meters")
@@ -116,8 +128,6 @@ def build_feature_raster(aoi_geom: ee.Geometry) -> ee.Image:
         ["ndvi", "ndre", "savi", "ndmi", "ndwi", "mndwi", "bsi", "nbr2"],
         ["ndvi_med", "ndre_med", "savi_med", "ndmi_med", "ndwi_med", "mndwi_med", "bsi_med", "nbr2_med"],
     )
-
-    # 150 m focal median on all optical bands (matches reduceRegions median @ 150 m buffer)
     s2_150 = s2_raw.focal_median(RADIUS_150, "circle", "meters")
 
     ndvi_p10 = (
@@ -125,7 +135,6 @@ def build_feature_raster(aoi_geom: ee.Geometry) -> ee.Image:
         .reduceNeighborhood(ee.Reducer.percentile([10]), k150)
         .rename("ndvi_p10")
     )
-
     low_ndvi_frac = (
         s2_raw.select("ndvi_med")
         .lt(LOW_NDVI_THRESH)
@@ -144,6 +153,7 @@ def build_feature_raster(aoi_geom: ee.Geometry) -> ee.Image:
     dist_kernel = ee.Kernel.euclidean(7500, "meters")
     perm_water1 = occurrence.gte(99).unmask(0)
     dist_perm_water_raw = perm_water1.distance(dist_kernel).rename("dist_perm_water_m")
+    dist_perm = dist_perm_water_raw.unmask(99999).rename("dist_perm_water_m")
     seasonal_water1 = recurrence.gt(0).Or(seasonality.gt(0)).unmask(0)
     dist_seasonal_water_raw = seasonal_water1.distance(dist_kernel).rename("dist_seasonal_water_m")
     dist_seasonal = dist_seasonal_water_raw.unmask(99999).rename("dist_seasonal_water_m")
@@ -153,12 +163,23 @@ def build_feature_raster(aoi_geom: ee.Geometry) -> ee.Image:
 
     ndvi_med_75 = s2_raw.select("ndvi_med").focal_median(RADIUS_75, "circle", "meters").rename("ndvi_med_75")
     bsi_med_75 = s2_raw.select("bsi_med").focal_median(RADIUS_75, "circle", "meters").rename("bsi_med_75")
+    nbr2_med_75 = s2_raw.select("nbr2_med").focal_median(RADIUS_75, "circle", "meters").rename("nbr2_med_75")
+    nbr2_med_40 = s2_raw.select("nbr2_med").focal_median(RADIUS_40, "circle", "meters").rename("nbr2_med_40")
+    bsi_med_40 = s2_raw.select("bsi_med").focal_median(RADIUS_40, "circle", "meters").rename("bsi_med_40")
     ndvi_med_300 = s2_raw.select("ndvi_med").focal_median(RADIUS_300, "circle", "meters").rename("ndvi_med_300")
 
     ndvi_med = s2_150.select("ndvi_med")
     bsi_med = s2_150.select("bsi_med")
+    nbr2_med = s2_150.select("nbr2_med")
+
     ndvi_300_minus_150 = ndvi_med_300.subtract(ndvi_med).rename("ndvi_300_minus_150")
+    ndvi_150_minus_75 = ndvi_med.subtract(ndvi_med_75).rename("ndvi_150_minus_75")
     bsi_75_minus_150 = bsi_med_75.subtract(bsi_med).rename("bsi_75_minus_150")
+    bsi_75_minus_40 = bsi_med_75.subtract(bsi_med_40).rename("bsi_75_minus_40")
+    bsi_150_minus_40 = bsi_med.subtract(bsi_med_40).rename("bsi_150_minus_40")
+    nbr2_75_minus_40 = nbr2_med_75.subtract(nbr2_med_40).rename("nbr2_75_minus_40")
+    nbr2_150_minus_75 = nbr2_med.subtract(nbr2_med_75).rename("nbr2_150_minus_75")
+    nbr2_150_minus_40 = nbr2_med.subtract(nbr2_med_40).rename("nbr2_150_minus_40")
 
     s1_col = (
         ee.ImageCollection("COPERNICUS/S1_GRD")
@@ -172,9 +193,12 @@ def build_feature_raster(aoi_geom: ee.Geometry) -> ee.Image:
     s1_med = s1_col.mean()
     vv_u = s1_med.select("VV").unmask(NO_DATA)
     vh_u = s1_med.select("VH").unmask(NO_DATA)
-    s1_vv = vv_u.focal_mean(RADIUS_150, "circle", "meters").rename("s1_vv_med_150m")
-    s1_vh = vh_u.focal_mean(RADIUS_150, "circle", "meters").rename("s1_vh_med_150m")
-    s1_ratio = s1_vv.subtract(s1_vh).rename("s1_vv_vh_ratio_150m")
+    s1_vv_150 = vv_u.focal_mean(RADIUS_150, "circle", "meters").rename("s1_vv_med_150m")
+    s1_vh_150 = vh_u.focal_mean(RADIUS_150, "circle", "meters").rename("s1_vh_med_150m")
+    s1_ratio_150 = s1_vv_150.subtract(s1_vh_150).rename("s1_vv_vh_ratio_150m")
+    s1_vv_40 = vv_u.focal_mean(RADIUS_40, "circle", "meters").rename("s1_vv_med_40m")
+    s1_vh_40 = vh_u.focal_mean(RADIUS_40, "circle", "meters").rename("s1_vh_med_40m")
+    s1_ratio_40 = s1_vv_40.subtract(s1_vh_40).rename("s1_vv_vh_ratio_40m")
 
     dem = ee.ImageCollection("COPERNICUS/DEM/GLO30").mosaic().select("DEM")
     slope = ee.Terrain.slope(dem)
@@ -204,7 +228,6 @@ def build_feature_raster(aoi_geom: ee.Geometry) -> ee.Image:
     lc_crop = lc.eq(40).float().focal_mean(RADIUS_150, "circle", "meters").rename("lc_cropland_frac")
     lc_tree = lc.eq(10).float().focal_mean(RADIUS_150, "circle", "meters").rename("lc_tree_frac")
 
-    # Assemble in RASTER_BAND_NAMES order
     out = ee.Image.cat(
         [
             s2_150.select("ndvi_med"),
@@ -220,12 +243,25 @@ def build_feature_raster(aoi_geom: ee.Geometry) -> ee.Image:
             s2_150.select("nbr2_med"),
             ndvi_med_75,
             bsi_med_75,
+            nbr2_med_75,
+            nbr2_med_40,
+            bsi_med_40,
             ndvi_med_300,
             ndvi_300_minus_150,
+            ndvi_150_minus_75,
             bsi_75_minus_150,
-            s1_vv,
-            s1_vh,
-            s1_ratio,
+            bsi_75_minus_40,
+            bsi_150_minus_40,
+            nbr2_75_minus_40,
+            nbr2_150_minus_75,
+            nbr2_150_minus_40,
+            s1_vv_150,
+            s1_vh_150,
+            s1_ratio_150,
+            s1_vv_40,
+            s1_vh_40,
+            s1_ratio_40,
+            dist_perm,
             dist_seasonal,
             water_persist,
             elev_m,
@@ -240,8 +276,7 @@ def build_feature_raster(aoi_geom: ee.Geometry) -> ee.Image:
         ]
     )
 
-    out = out.clip(aoi_geom).float()
-    return out
+    return out.clip(aoi_geom).float()
 
 
 def start_raster_export_task(
@@ -251,22 +286,17 @@ def start_raster_export_task(
     scale_m: float = 30.0,
     file_prefix: str | None = None,
 ) -> tuple[ee.batch.Task, str, str]:
-    """
-    Start Export.image.toDrive for the feature stack.
-    Returns (task, description, file_prefix) for polling and Drive download.
-    """
     if description is None:
         description = f"camp_raster_{uuid.uuid4().hex[:12]}"
     if file_prefix is None:
         file_prefix = description
     image = build_feature_raster(aoi_geom)
-    region = aoi_geom
     task = ee.batch.Export.image.toDrive(
         image=image,
         description=description[:100],
         folder=folder,
         fileNamePrefix=file_prefix[:100],
-        region=region,
+        region=aoi_geom,
         scale=scale_m,
         maxPixels=1e13,
         fileFormat="GeoTIFF",
@@ -279,7 +309,6 @@ def export_feature_raster_for_aoi_geojson(
     folder: str = "GEEFinal",
     scale_m: float = 30.0,
 ) -> tuple[ee.batch.Task, str, str]:
-    """Parse GeoJSON geometry dict to ee.Geometry and start export."""
     g = geojson
     if g.get("type") == "Feature":
         geom = ee.Geometry(g["geometry"])
