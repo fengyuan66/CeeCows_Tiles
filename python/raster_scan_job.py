@@ -4,15 +4,27 @@ Background job: GEE focal GeoTIFF export + Drive download + score_raster.py
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 OUTPUTS_DIR = SCRIPT_DIR / "outputs"
 RASTER_SCAN_ROOT = OUTPUTS_DIR / "raster_scan"
 GEE_DRIVE_FOLDER = "GEEFinal"
+
+
+def _drive_download_chunk_bytes() -> int:
+    """MediaIoBaseDownload default is 1 MB — too many round trips for multi-GB GeoTIFFs."""
+    try:
+        mb = float(os.environ.get("CEECOWS_DRIVE_CHUNK_MB", "128").strip())
+    except ValueError:
+        mb = 128.0
+    return max(1024 * 1024, int(mb * 1024 * 1024))
 
 
 def _wait_for_task(task, timeout_seconds: int = 7200, poll_interval: int = 15, log: list | None = None) -> bool:
@@ -99,8 +111,17 @@ def merge_feature_and_distance_tifs(
             dst.set_band_description(i + 1, name)
 
 
-def download_geotiff_from_drive(file_prefix: str, folder_name: str, out_path: Path, log: list | None = None) -> bool:
+def download_geotiff_from_drive(
+    file_prefix: str,
+    folder_name: str,
+    out_path: Path,
+    log: list | None = None,
+    *,
+    chunk_bytes: int | None = None,
+) -> bool:
     """Find the most recent Drive file whose name contains file_prefix and ends with .tif, download to out_path."""
+    chunk_bytes = chunk_bytes if chunk_bytes is not None else _drive_download_chunk_bytes()
+
     def _msg(s: str) -> None:
         if log is not None:
             log.append(s)
@@ -165,13 +186,14 @@ def download_geotiff_from_drive(file_prefix: str, folder_name: str, out_path: Pa
         _msg(f"  No .tif file containing '{file_prefix}' in '{folder_name}'. Download from Earth Engine Tasks if needed.")
         return False
     file_id = file_list[0]["id"]
-    _msg(f"  Downloading Drive file: {file_list[0].get('name', file_id)}")
+    fname = file_list[0].get("name", file_id)
+    _msg(f"  Downloading Drive file: {fname} (chunk {chunk_bytes // (1024 * 1024)} MB)")
 
     try:
         request = service.files().get_media(fileId=file_id)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with open(out_path, "wb") as fh:
-            downloader = MediaIoBaseDownload(fh, request)
+            downloader = MediaIoBaseDownload(fh, request, chunksize=chunk_bytes)
             done = False
             while not done:
                 _, done = downloader.next_chunk()
@@ -179,6 +201,47 @@ def download_geotiff_from_drive(file_prefix: str, folder_name: str, out_path: Pa
     except Exception as e:
         _msg(f"  Drive download failed: {e}")
         return False
+
+
+def download_two_geotiffs_from_drive_parallel(
+    prefix_a: str,
+    prefix_b: str,
+    folder_name: str,
+    path_a: Path,
+    path_b: Path,
+    log: list | None = None,
+) -> tuple[bool, bool]:
+    """
+    Download two Drive exports at once (separate HTTPS streams).
+    Wall time ≈ max(duration_a, duration_b) instead of sum — often ~2× faster for split export.
+    """
+    chunk = _drive_download_chunk_bytes()
+    lock = threading.Lock()
+
+    def _msg(s: str) -> None:
+        if log is not None:
+            with lock:
+                log.append(s)
+
+    def _one(prefix: str, out: Path, label: str) -> bool:
+        _msg(f"  [{label}] starting…")
+        ok = download_geotiff_from_drive(prefix, folder_name, out, log=None, chunk_bytes=chunk)
+        if ok:
+            _msg(f"  [{label}] done → {out.name}")
+        else:
+            _msg(f"  [{label}] failed")
+        return ok
+
+    _msg(
+        f"  Parallel Drive download (2 files, {chunk // (1024 * 1024)} MB chunks). "
+        "Override with CEECOWS_DRIVE_CHUNK_MB if needed."
+    )
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        fa = ex.submit(_one, prefix_a, path_a, "features")
+        fb = ex.submit(_one, prefix_b, path_b, "distance")
+        ok_a = fa.result()
+        ok_b = fb.result()
+    return ok_a, ok_b
 
 
 def run_raster_scan_pipeline(
@@ -257,9 +320,10 @@ def run_raster_scan_pipeline(
     tif_features = job_dir / "feature_stack_features.tif"
     tif_distance = job_dir / "feature_stack_distance.tif"
     tif_path = job_dir / "feature_stack.tif"
-    _log("Downloading GeoTIFFs from Google Drive...")
-    ok_a = download_geotiff_from_drive(fp_feat, drive_folder, tif_features, log=log)
-    ok_b = download_geotiff_from_drive(fp_dist, drive_folder, tif_distance, log=log)
+    _log("Downloading GeoTIFFs from Google Drive (parallel + large chunks)…")
+    ok_a, ok_b = download_two_geotiffs_from_drive_parallel(
+        fp_feat, fp_dist, drive_folder, tif_features, tif_distance, log=log
+    )
     if not ok_a or not ok_b:
         return {
             "ok": False,

@@ -63,7 +63,7 @@
 
   <label>Export resolution (meters)</label>
   <input type="number" id="scale_m" value="30" min="10" max="100" step="5" />
-  <p class="hint">30 m is faster and smaller; 10 m is closer to Sentinel-2 sampling.</p>
+  <p class="hint">30 m is faster and smaller; 10 m is closer to Sentinel-2 sampling. Large AOIs: the server downloads both GEE GeoTIFFs <strong>in parallel</strong> with <strong>128&nbsp;MB</strong> HTTP chunks by default (<code>CEECOWS_DRIVE_CHUNK_MB</code>).</p>
 
   <p>Use the polygon tool on the map, then start the job. After it finishes, <strong>click the map</strong> inside the AOI for SHAP (samples <code>feature_stack.tif</code> at that pixel).</p>
   <div id="map"></div>
