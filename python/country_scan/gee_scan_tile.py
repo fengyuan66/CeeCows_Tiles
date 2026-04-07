@@ -32,7 +32,7 @@ EXPORT_COLUMNS = [
     "ndvi_med_75", "bsi_med_75",
     "ndvi_med_300", "ndvi_300_minus_150", "bsi_75_minus_150",
     "s1_vv_med_150m", "s1_vh_med_150m", "s1_vv_vh_ratio_150m",
-    "dist_perm_water_m", "dist_seasonal_water_m", "water_persist",
+    "water_persist",
     "elev_mean", "slope_mean", "tpi_mean", "roughness_mean",
     "lc_mode", "lc_grass_frac", "lc_wetland_frac", "lc_cropland_frac", "lc_tree_frac",
 ]
@@ -110,18 +110,9 @@ def build_scan_fc(aoi_geom, tile_id: str):
     ]
     wetness_freq_img = _get_wetness_freq(SCAN_START, SCAN_END)
 
-    # JRC GSW water (identical to Step 1)
+    # JRC GSW (water_persist only; no GSW distance bands)
     gsw = ee.Image("JRC/GSW1_4/GlobalSurfaceWater")
     occurrence = gsw.select("occurrence")
-    seasonality = gsw.select("seasonality")
-    recurrence = gsw.select("recurrence")
-    dist_kernel = ee.Kernel.euclidean(7500, "meters")
-    perm_water1 = occurrence.gte(99).unmask(0)
-    dist_perm_water_raw = perm_water1.distance(dist_kernel).rename("dist_perm_water_m")
-    dist_perm_water = dist_perm_water_raw.unmask(99999)
-    seasonal_water1 = recurrence.gt(0).Or(seasonality.gt(0)).unmask(0)  # noqa: SIM222
-    dist_seasonal_water_raw = seasonal_water1.distance(dist_kernel).rename("dist_seasonal_water_m")
-    dist_seasonal_water = dist_seasonal_water_raw.unmask(99999)
     water_persist_img = occurrence.rename("water_persist").unmask(0)
 
     # DEM
@@ -325,22 +316,6 @@ def build_scan_fc(aoi_geom, tile_id: str):
         return f.set("s1_vv_vh_ratio_150m", ratio)
 
     fc = fc.map(add_ratio)
-
-    # Water distances (point)
-    fc_dist = ee.Image.cat([dist_perm_water, dist_seasonal_water]).reduceRegions(
-        collection=grid_points,
-        reducer=ee.Reducer.first(),
-        scale=30,
-        maxPixelsPerRegion=1e9,
-        tileScale=TILE_SCALE,
-    )
-    def merge_dist(i):
-        fa = ee.Feature(fc.toList(n).get(i))
-        fb = ee.Feature(fc_dist.toList(n).get(i))
-        return fa.set("dist_perm_water_m", fb.get("dist_perm_water_m")).set(
-            "dist_seasonal_water_m", fb.get("dist_seasonal_water_m")
-        )
-    fc = ee.FeatureCollection(ee.List.sequence(0, n.subtract(1)).map(merge_dist))
 
     # DEM 100 m
     fc_dem = dem_img.reduceRegions(

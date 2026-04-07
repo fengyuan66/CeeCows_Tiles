@@ -15,9 +15,6 @@ var LOW_NDVI_THRESH = 0.2;
 var WETNESS_THRESH  = 0;      // NDWI or MNDWI > this for wetness_freq
 var SCALE_S2 = 10;
 var SCALE_S1 = 10;
-/** GSW distance(): metric CRS + coarse scale — see gee_raster_export.py */
-var DIST_WATER_COMPUTE_SCALE_M = 50;
-var PROJ_DIST_METRIC = ee.Projection('EPSG:3857');
 var RADIUS_40  = 40;   // tight core (NBR2/BSI/SAR fine-scale)
 var RADIUS_75  = 75;   // core (NDVI/BSI/NBR2)
 var RADIUS_150 = 150;  // primary optical + SAR
@@ -166,27 +163,9 @@ function toDb(img) {
 
 var s1Bounds = LABELED_POINTS.geometry().bounds();
 
-// ============== JRC GSW WATER (0 m distance, 300 m water_persist) ==============
+// ============== JRC GSW (water_persist only; no GSW distance bands) ==============
 var gsw = ee.Image('JRC/GSW1_4/GlobalSurfaceWater');
 var occurrence = gsw.select('occurrence');
-var seasonality = gsw.select('seasonality');
-var recurrence = gsw.select('recurrence');
-
-// Permanent water: high occurrence (e.g. >99%). Distance on 30 m grid avoids 512-px kernel error at 10 m export.
-var DIST_KERNEL = ee.Kernel.euclidean(7500, 'meters');
-var projS2 = s2Img.select(0).projection();
-var permWater1 = occurrence.gte(99).unmask(0);  // 1 at water, 0 elsewhere
-var seasonalWater1 = recurrence.gt(0).or(seasonality.gt(0)).unmask(0);
-var permCoarse = permWater1.reproject({ crs: PROJ_DIST_METRIC, scale: DIST_WATER_COMPUTE_SCALE_M });
-var seasonalCoarse = seasonalWater1.reproject({ crs: PROJ_DIST_METRIC, scale: DIST_WATER_COMPUTE_SCALE_M });
-var distPermWaterRaw = permCoarse.distance(DIST_KERNEL).rename('dist_perm_water_m');
-var distSeasonalWaterRaw = seasonalCoarse.distance(DIST_KERNEL).rename('dist_seasonal_water_m');
-var distPermWater = distPermWaterRaw.unmask(99999).reproject({ crs: projS2, scale: SCALE_S2 });  // beyond 7.5 km -> 99999
-var distPermMasked = distPermWaterRaw.mask().not().unmask(0).reproject({ crs: projS2, scale: SCALE_S2 }).rename('dist_perm_masked');  // 1 = beyond range
-var distSeasonalWater = distSeasonalWaterRaw.unmask(99999).reproject({ crs: projS2, scale: SCALE_S2 });
-var distSeasonalMasked = distSeasonalWaterRaw.mask().not().unmask(0).reproject({ crs: projS2, scale: SCALE_S2 }).rename('dist_seasonal_masked');
-
-// Water persistence in buffer: mean occurrence in 300m (0-100 scale). Unmask so no nulls.
 var waterPersistImg = occurrence.rename('water_persist').unmask(0);
 
 // ============== DEM (100 m) ==============
@@ -396,28 +375,6 @@ fc = fc.map(function(f) {
   return f.set('s1_vv_vh_ratio_40m', ratio);
 });
 
-// Point: water distances (unmasked so we get 99999 beyond 7.5 km); debug = why null or beyond range
-var fcDist = ee.Image.cat([distPermWater, distSeasonalWater, distPermMasked, distSeasonalMasked]).reduceRegions({
-  collection: LABELED_POINTS,
-  reducer: ee.Reducer.first(),
-  scale: 30,
-  maxPixelsPerRegion: 1e9,
-  tileScale: TILE_SCALE
-});
-fc = ee.FeatureCollection(ee.List.sequence(0, n.subtract(1)).map(function(i) {
-  var fa = ee.Feature(fc.toList(n).get(i));
-  var fb = ee.Feature(fcDist.toList(n).get(i));
-  var permM = ee.Number(fb.get('dist_perm_masked')).eq(1);
-  var seasonM = ee.Number(fb.get('dist_seasonal_masked')).eq(1);
-  var permWhy = ee.Algorithms.If(permM, 'beyond_7.5km_filled_99999', 'ok');
-  var seasonWhy = ee.Algorithms.If(seasonM, 'beyond_7.5km_filled_99999', 'ok');
-  return fa
-    .set('dist_perm_water_m', fb.get('dist_perm_water_m'))
-    .set('dist_seasonal_water_m', fb.get('dist_seasonal_water_m'))
-    .set('debug_dist_perm_water_m_why', permWhy)
-    .set('debug_dist_seasonal_water_m_why', seasonWhy);
-}));
-
 // 100 m: DEM
 var fcDem = demImg.reduceRegions({
   collection: pts100,
@@ -488,13 +445,13 @@ var exportColumns = [
   // SAR 40 m
   's1_vv_med_40m','s1_vh_med_40m','s1_vv_vh_ratio_40m',
   // Water & terrain
-  'dist_perm_water_m','dist_seasonal_water_m','water_persist',
+  'water_persist',
   'elev_mean','slope_mean','tpi_mean','roughness_mean',
   // Land cover
   'lc_mode','lc_grass_frac','lc_wetland_frac','lc_cropland_frac','lc_tree_frac',
   // Debug columns
   'debug_ndvi_p10_why','debug_low_ndvi_frac_why','debug_wetness_freq_why',
-  'debug_dist_perm_water_m_why','debug_dist_seasonal_water_m_why','debug_water_persist_why','debug_lc_mode_why'
+  'debug_water_persist_why','debug_lc_mode_why'
 ];
 
 // --- Export to Google Drive (CSV)

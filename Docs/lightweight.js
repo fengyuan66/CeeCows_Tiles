@@ -204,26 +204,9 @@ var sarDisturbPersist = vvAnom.abs().max(vhAnom.abs()).gt(S1_ANOM_THRESH).multip
 
 var s1Img = ee.Image.cat([vvMed, vhMed, ratioCurrentDb, vvAnom, vhAnom, ratioAnom, sarDisturbPersist]);
 
-// ============== JRC GSW WATER (0 m distance, 300 m water_persist) ==============
+// ============== JRC GSW (water_persist only; no GSW distance bands) ==============
 var gsw = ee.Image('JRC/GSW1_4/GlobalSurfaceWater');
 var occurrence = gsw.select('occurrence');
-var seasonality = gsw.select('seasonality');
-var recurrence = gsw.select('recurrence');
-
-// Permanent water: high occurrence (e.g. >99%). Kernel radius must fit GEE 512-pixel limit (~7.5 km at 30m).
-var DIST_KERNEL = ee.Kernel.euclidean(7500, 'meters');
-var permWater1 = occurrence.gte(99).unmask(0);  // 1 at water, 0 elsewhere
-var distPermWaterRaw = permWater1.distance(DIST_KERNEL).rename('dist_perm_water_m');
-var distPermWater = distPermWaterRaw.unmask(99999);  // beyond 7.5 km -> 99999
-var distPermMasked = distPermWaterRaw.mask().not().unmask(0).rename('dist_perm_masked');  // 1 = beyond range
-
-// Seasonal water: any recurrence or seasonality
-var seasonalWater1 = recurrence.gt(0).or(seasonality.gt(0)).unmask(0);
-var distSeasonalWaterRaw = seasonalWater1.distance(DIST_KERNEL).rename('dist_seasonal_water_m');
-var distSeasonalWater = distSeasonalWaterRaw.unmask(99999);
-var distSeasonalMasked = distSeasonalWaterRaw.mask().not().unmask(0).rename('dist_seasonal_masked');
-
-// Water persistence in buffer: mean occurrence in 300m (0-100 scale). Unmask so no nulls.
 var waterPersistImg = occurrence.rename('water_persist').unmask(0);
 
 // ============== DEM (100 m) ==============
@@ -373,28 +356,6 @@ fc = ee.FeatureCollection(ee.List.sequence(0, n.subtract(1)).map(function(i) {
   return updated.set('debug_s1_why', s1Why);
 }));
 
-// Point: water distances (unmasked so we get 99999 beyond 7.5 km); debug = why null or beyond range
-var fcDist = ee.Image.cat([distPermWater, distSeasonalWater, distPermMasked, distSeasonalMasked]).reduceRegions({
-  collection: LABELED_POINTS,
-  reducer: ee.Reducer.first(),
-  scale: 30,
-  maxPixelsPerRegion: 1e9,
-  tileScale: TILE_SCALE
-});
-fc = ee.FeatureCollection(ee.List.sequence(0, n.subtract(1)).map(function(i) {
-  var fa = ee.Feature(fc.toList(n).get(i));
-  var fb = ee.Feature(fcDist.toList(n).get(i));
-  var permM = ee.Number(fb.get('dist_perm_masked')).eq(1);
-  var seasonM = ee.Number(fb.get('dist_seasonal_masked')).eq(1);
-  var permWhy = ee.Algorithms.If(permM, 'beyond_7.5km_filled_99999', 'ok');
-  var seasonWhy = ee.Algorithms.If(seasonM, 'beyond_7.5km_filled_99999', 'ok');
-  return fa
-    .set('dist_perm_water_m', fb.get('dist_perm_water_m'))
-    .set('dist_seasonal_water_m', fb.get('dist_seasonal_water_m'))
-    .set('debug_dist_perm_water_m_why', permWhy)
-    .set('debug_dist_seasonal_water_m_why', seasonWhy);
-}));
-
 // 100 m: DEM
 var fcDem = demImg.reduceRegions({
   collection: pts100,
@@ -442,10 +403,10 @@ var exportColumns = [
   'ndmi_med','ndwi_med','mndwi_med','wetness_freq',
   'bsi_med','nbr2_med',
   's1_vv_med','s1_vh_med','s1_vv_vh_ratio','s1_vv_anom','s1_vh_anom','s1_ratio_anom','sar_disturb_persist',
-  'dist_perm_water_m','dist_seasonal_water_m','water_persist',
+  'water_persist',
   'elev_mean','slope_mean','tpi_mean','roughness_mean',
   'lc_mode','lc_grass_frac','lc_wetland_frac','lc_cropland_frac','lc_tree_frac',
-  'debug_ndvi_p10_why','debug_low_ndvi_frac_why','debug_wetness_freq_why','debug_s1_why','debug_dist_perm_water_m_why','debug_dist_seasonal_water_m_why','debug_water_persist_why','debug_lc_mode_why'
+  'debug_ndvi_p10_why','debug_low_ndvi_frac_why','debug_wetness_freq_why','debug_s1_why','debug_water_persist_why','debug_lc_mode_why'
 ];
 
 // --- Export to Google Drive (CSV)

@@ -49,11 +49,6 @@ def clean(df: pd.DataFrame, feature_cols: list[str]) -> pd.DataFrame:
         if col in df.columns and pd.api.types.is_numeric_dtype(df[col]):
             df[col] = df[col].replace(list(NO_DATA_SENTINELS), np.nan)
 
-    # Clamp 99999 water distances to 7500m (NOT missing)
-    for c in ["dist_perm_water_m", "dist_seasonal_water_m"]:
-        if c in df.columns:
-            df[c] = df[c].replace(99999, 7500).replace(99999.0, 7500.0)
-
     return df
 
 
@@ -66,13 +61,12 @@ def add_combo_features(df: pd.DataFrame) -> None:
         df["open_wet"] = d["low_ndvi_frac"] * d["water_persist"]
     if "lc_grass_frac" in d.columns and "low_ndvi_frac" in d.columns:
         df["grass_open"] = d["lc_grass_frac"] * d["low_ndvi_frac"]
-    # Water-proximity combos use dist_seasonal_water_m (dist_perm excluded from training)
-    if "bsi_med" in d.columns and "dist_seasonal_water_m" in d.columns:
-        df["bare_near_water"] = d["bsi_med"] / (d["dist_seasonal_water_m"] + 1)
-    if "ndvi_med" in d.columns and "dist_seasonal_water_m" in d.columns:
-        df["veg_near_water"] = d["ndvi_med"] / (d["dist_seasonal_water_m"] + 1)
-    if "slope_mean" in d.columns and "dist_seasonal_water_m" in d.columns:
-        df["flat_near_water"] = (1 / (d["slope_mean"] + 1)) * (1 / (d["dist_seasonal_water_m"] + 1))
+    if "bsi_med" in d.columns and "wetness_freq" in d.columns:
+        df["bare_near_water"] = d["bsi_med"] * d["wetness_freq"]
+    if "ndvi_med" in d.columns and "wetness_freq" in d.columns:
+        df["veg_near_water"] = d["ndvi_med"] * d["wetness_freq"]
+    if "slope_mean" in d.columns and "wetness_freq" in d.columns:
+        df["flat_near_water"] = (1 / (d["slope_mean"] + 1)) * d["wetness_freq"]
 
 
 # ---------------------------------------------------------------------------

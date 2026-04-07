@@ -19,9 +19,6 @@ var LOW_NDVI_THRESH = 0.2;
 var WETNESS_THRESH  = 0;
 var SCALE_S2 = 10;
 var SCALE_S1 = 10;
-/** GSW distance(): see gee_raster_export.py */
-var DIST_WATER_COMPUTE_SCALE_M = 50;
-var PROJ_DIST_METRIC = ee.Projection('EPSG:3857');
 var RADIUS_40  = 40;
 var RADIUS_75  = 75;
 var RADIUS_150 = 150;
@@ -104,23 +101,9 @@ function getWetnessFreq(start, end) {
 }
 var wetnessFreqImg = getWetnessFreq(SCAN_START, SCAN_END);
 
-// ============== JRC GSW WATER (identical to Step 1) ==============
+// ============== JRC GSW (water_persist only; no GSW distance bands) ==============
 var gsw = ee.Image('JRC/GSW1_4/GlobalSurfaceWater');
 var occurrence = gsw.select('occurrence');
-var seasonality = gsw.select('seasonality');
-var recurrence = gsw.select('recurrence');
-var DIST_KERNEL = ee.Kernel.euclidean(7500, 'meters');
-var projS2 = s2Img.select(0).projection();
-var permWater1 = occurrence.gte(99).unmask(0);
-var seasonalWater1 = recurrence.gt(0).or(seasonality.gt(0)).unmask(0);
-var permCoarse = permWater1.reproject({ crs: PROJ_DIST_METRIC, scale: DIST_WATER_COMPUTE_SCALE_M });
-var seasonalCoarse = seasonalWater1.reproject({ crs: PROJ_DIST_METRIC, scale: DIST_WATER_COMPUTE_SCALE_M });
-var distPermWaterRaw = permCoarse.distance(DIST_KERNEL).rename('dist_perm_water_m');
-var distSeasonalWaterRaw = seasonalCoarse.distance(DIST_KERNEL).rename('dist_seasonal_water_m');
-var distPermWater = distPermWaterRaw.unmask(99999).reproject({ crs: projS2, scale: SCALE_S2 });
-var distPermMasked = distPermWaterRaw.mask().not().unmask(0).reproject({ crs: projS2, scale: SCALE_S2 }).rename('dist_perm_masked');
-var distSeasonalWater = distSeasonalWaterRaw.unmask(99999).reproject({ crs: projS2, scale: SCALE_S2 });
-var distSeasonalMasked = distSeasonalWaterRaw.mask().not().unmask(0).reproject({ crs: projS2, scale: SCALE_S2 }).rename('dist_seasonal_masked');
 var waterPersistImg = occurrence.rename('water_persist').unmask(0);
 
 // ============== DEM (identical to Step 1) ==============
@@ -292,18 +275,6 @@ fc = fc.map(function(f) {
   return f.set('s1_vv_vh_ratio_40m', ratio);
 });
 
-// ----- Water distances (point) -----
-var fcDist = ee.Image.cat([distPermWater, distSeasonalWater, distPermMasked, distSeasonalMasked]).reduceRegions({
-  collection: GRID_POINTS, reducer: ee.Reducer.first(), scale: 30, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE
-});
-fc = ee.FeatureCollection(ee.List.sequence(0, n.subtract(1)).map(function(i) {
-  var fa = ee.Feature(fc.toList(n).get(i));
-  var fb = ee.Feature(fcDist.toList(n).get(i));
-  return fa
-    .set('dist_perm_water_m', fb.get('dist_perm_water_m'))
-    .set('dist_seasonal_water_m', fb.get('dist_seasonal_water_m'));
-}));
-
 // ----- DEM (100 m) -----
 var fcDem = demImg.reduceRegions({ collection: pts100, reducer: ee.Reducer.mean(), scale: 30, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
 fc = ee.FeatureCollection(ee.List.sequence(0, n.subtract(1)).map(function(i) {
@@ -357,7 +328,7 @@ var exportColumns = [
   // SAR 40 m
   's1_vv_med_40m','s1_vh_med_40m','s1_vv_vh_ratio_40m',
   // Water & terrain
-  'dist_perm_water_m','dist_seasonal_water_m','water_persist',
+  'water_persist',
   'elev_mean','slope_mean','tpi_mean','roughness_mean',
   // Land cover
   'lc_mode','lc_grass_frac','lc_wetland_frac','lc_cropland_frac','lc_tree_frac'

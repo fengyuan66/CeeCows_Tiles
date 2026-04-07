@@ -12,8 +12,6 @@ import joblib
 import numpy as np
 
 NO_DATA_SENTINELS = {-9999, -9999.0}
-DISTANCE_SENTINEL = 99999
-DISTANCE_SENTINEL_MAX_M = 7500
 COMBO_CLIP_LOW, COMBO_CLIP_HIGH = -5.0, 5.0
 
 
@@ -28,18 +26,6 @@ def apply_sentinels_scalar(d: dict[str, float]) -> None:
             continue
         if fv in NO_DATA_SENTINELS or np.isclose(fv, -9999.0):
             d[col] = float("nan")
-    for col in ("dist_perm_water_m", "dist_seasonal_water_m"):
-        if col not in d:
-            continue
-        v = d[col]
-        if v is None:
-            continue
-        try:
-            fv = float(v)
-        except (TypeError, ValueError):
-            continue
-        if np.isclose(fv, float(DISTANCE_SENTINEL)):
-            d[col] = float(DISTANCE_SENTINEL_MAX_M)
 
 
 def add_combo_features_scalar(d: dict[str, float]) -> None:
@@ -49,12 +35,12 @@ def add_combo_features_scalar(d: dict[str, float]) -> None:
         d["open_wet"] = d["low_ndvi_frac"] * d["water_persist"]
     if "lc_grass_frac" in d and "low_ndvi_frac" in d:
         d["grass_open"] = d["lc_grass_frac"] * d["low_ndvi_frac"]
-    if "bsi_med" in d and "dist_seasonal_water_m" in d:
-        d["bare_near_water"] = d["bsi_med"] / (d["dist_seasonal_water_m"] + 1.0)
-    if "ndvi_med" in d and "dist_seasonal_water_m" in d:
-        d["veg_near_water"] = d["ndvi_med"] / (d["dist_seasonal_water_m"] + 1.0)
-    if "slope_mean" in d and "dist_seasonal_water_m" in d:
-        d["flat_near_water"] = (1.0 / (d["slope_mean"] + 1.0)) * (1.0 / (d["dist_seasonal_water_m"] + 1.0))
+    if "bsi_med" in d and "wetness_freq" in d:
+        d["bare_near_water"] = d["bsi_med"] * d["wetness_freq"]
+    if "ndvi_med" in d and "wetness_freq" in d:
+        d["veg_near_water"] = d["ndvi_med"] * d["wetness_freq"]
+    if "slope_mean" in d and "wetness_freq" in d:
+        d["flat_near_water"] = (1.0 / (d["slope_mean"] + 1.0)) * d["wetness_freq"]
     for k in ("bare_flat", "open_wet", "grass_open", "bare_near_water", "veg_near_water", "flat_near_water"):
         if k in d and d[k] is not None and np.isfinite(d[k]):
             d[k] = float(np.clip(d[k], COMBO_CLIP_LOW, COMBO_CLIP_HIGH))
@@ -148,11 +134,6 @@ def apply_sentinels_arrays(d: dict[str, np.ndarray]) -> None:
             d[col] = a
         for s in NO_DATA_SENTINELS_ARR:
             a[np.isclose(a, float(s))] = np.nan
-    for col in ("dist_perm_water_m", "dist_seasonal_water_m"):
-        if col not in d:
-            continue
-        a = d[col]
-        a[np.isclose(a, float(DISTANCE_SENTINEL))] = DISTANCE_SENTINEL_MAX_M
 
 
 def add_combo_numpy(d: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -163,12 +144,12 @@ def add_combo_numpy(d: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
         o["open_wet"] = d["low_ndvi_frac"] * d["water_persist"]
     if "lc_grass_frac" in d and "low_ndvi_frac" in d:
         o["grass_open"] = d["lc_grass_frac"] * d["low_ndvi_frac"]
-    if "bsi_med" in d and "dist_seasonal_water_m" in d:
-        o["bare_near_water"] = d["bsi_med"] / (d["dist_seasonal_water_m"] + 1.0)
-    if "ndvi_med" in d and "dist_seasonal_water_m" in d:
-        o["veg_near_water"] = d["ndvi_med"] / (d["dist_seasonal_water_m"] + 1.0)
-    if "slope_mean" in d and "dist_seasonal_water_m" in d:
-        o["flat_near_water"] = (1.0 / (d["slope_mean"] + 1.0)) * (1.0 / (d["dist_seasonal_water_m"] + 1.0))
+    if "bsi_med" in d and "wetness_freq" in d:
+        o["bare_near_water"] = d["bsi_med"] * d["wetness_freq"]
+    if "ndvi_med" in d and "wetness_freq" in d:
+        o["veg_near_water"] = d["ndvi_med"] * d["wetness_freq"]
+    if "slope_mean" in d and "wetness_freq" in d:
+        o["flat_near_water"] = (1.0 / (d["slope_mean"] + 1.0)) * d["wetness_freq"]
     for k, v in o.items():
         o[k] = np.clip(v, COMBO_CLIP_LOW, COMBO_CLIP_HIGH)
     return o

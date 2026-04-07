@@ -38,10 +38,6 @@ from sklearn.model_selection import StratifiedKFold, cross_val_score
 # ---------------------------------------------------------------------------
 LABEL_COL = "label"
 NO_DATA_SENTINELS = {-9999, -9999.0}
-# Distance columns that may use 99999 as "far" sentinel; clamp to max meaningful (m)
-DISTANCE_SENTINEL = 99999
-DISTANCE_SENTINEL_MAX_M = 7500
-DISTANCE_COLS = ["dist_perm_water_m", "dist_seasonal_water_m"]
 
 # Feature columns (must match Step 1 export, excluding debug_* and label)
 # Combo features are computed in add_combo_features() from base columns
@@ -64,8 +60,8 @@ FEATURE_COLS = [
     "s1_vv_med_150m", "s1_vh_med_150m", "s1_vv_vh_ratio_150m",
     # SAR 40 m
     "s1_vv_med_40m", "s1_vh_med_40m", "s1_vv_vh_ratio_40m",
-    # Water (dist_perm_water_m excluded from training; kept in GEE export only)
-    "dist_seasonal_water_m", "water_persist",
+    # Water (JRC occurrence — no GSW distance rasters)
+    "water_persist",
     # DEM
     "elev_mean", "slope_mean", "tpi_mean", "roughness_mean",
     # Land cover
@@ -170,15 +166,6 @@ def load_and_clean(csv_path: pathlib.Path) -> pd.DataFrame:
         if pd.api.types.is_numeric_dtype(df[col]):
             df[col] = df[col].replace(list(NO_DATA_SENTINELS), np.nan)
 
-    for col in DISTANCE_COLS:
-        if col not in df.columns:
-            continue
-        if pd.api.types.is_numeric_dtype(df[col]):
-            df[col] = df[col].replace(
-                [DISTANCE_SENTINEL, float(DISTANCE_SENTINEL)],
-                DISTANCE_SENTINEL_MAX_M,
-            )
-
     return df
 
 
@@ -198,13 +185,13 @@ def add_combo_features(df: pd.DataFrame) -> None:
         df["open_wet"] = d["low_ndvi_frac"] * d["water_persist"]
     if "lc_grass_frac" in d.columns and "low_ndvi_frac" in d.columns:
         df["grass_open"] = d["lc_grass_frac"] * d["low_ndvi_frac"]
-    # Water-proximity combos now use dist_seasonal_water_m (dist_perm excluded from training)
-    if "bsi_med" in d.columns and "dist_seasonal_water_m" in d.columns:
-        df["bare_near_water"] = d["bsi_med"] / (d["dist_seasonal_water_m"] + 1)
-    if "ndvi_med" in d.columns and "dist_seasonal_water_m" in d.columns:
-        df["veg_near_water"] = d["ndvi_med"] / (d["dist_seasonal_water_m"] + 1)
-    if "slope_mean" in d.columns and "dist_seasonal_water_m" in d.columns:
-        df["flat_near_water"] = (1 / (d["slope_mean"] + 1)) * (1 / (d["dist_seasonal_water_m"] + 1))
+    # Water-adjacency proxies (spectral wetness frequency, 0–1) — no GSW distance bands
+    if "bsi_med" in d.columns and "wetness_freq" in d.columns:
+        df["bare_near_water"] = d["bsi_med"] * d["wetness_freq"]
+    if "ndvi_med" in d.columns and "wetness_freq" in d.columns:
+        df["veg_near_water"] = d["ndvi_med"] * d["wetness_freq"]
+    if "slope_mean" in d.columns and "wetness_freq" in d.columns:
+        df["flat_near_water"] = (1 / (d["slope_mean"] + 1)) * d["wetness_freq"]
     for col in COMBO_FEATURE_NAMES:
         if col in df.columns and pd.api.types.is_numeric_dtype(df[col]):
             df[col] = df[col].clip(lower=COMBO_CLIP_LOW, upper=COMBO_CLIP_HIGH)

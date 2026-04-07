@@ -43,14 +43,14 @@ SCAN_RESULTS_DIR.mkdir(exist_ok=True)
 
 
 def _max_upload_bytes_from_env() -> int:
-    """Per-request body limit (one file or features+distance combined). Override: CEECOWS_MAX_UPLOAD_MB."""
+    """Per-request body limit (e.g. feature_stack.tif upload). Override: CEECOWS_MAX_UPLOAD_MB."""
     raw = os.environ.get("CEECOWS_MAX_UPLOAD_MB") or os.environ.get("MAX_CONTENT_LENGTH_MB")
     if raw:
         try:
             return int(float(raw.strip()) * 1024 * 1024)
         except ValueError:
             pass
-    return 2048 * 1024 * 1024  # 2 GB default — large GeoTIFFs + split-export pair
+    return 2048 * 1024 * 1024  # 2 GB default — large multi-band GeoTIFF uploads
 
 
 app = Flask(__name__)
@@ -498,9 +498,8 @@ def raster_scan_score_upload():
                     "ok": False,
                     "error": (
                         f"This GeoTIFF has {n_bands} bands; scoring expects {expected}. "
-                        "After the split GEE export, use the merged 43-band feature_stack.tif "
-                        "(or run the app pipeline so it merges *_features + *_distance). "
-                        "The *_features.tif file alone has only 41 bands."
+                        "Export or download the full multi-band feature stack from Earth Engine "
+                        "(same band order as gee_raster_export.RASTER_BAND_NAMES)."
                     ),
                 }
             ), 400
@@ -508,50 +507,6 @@ def raster_scan_score_upload():
         return jsonify({"ok": False, "error": f"Could not read GeoTIFF bands: {e}"}), 400
 
     payload, status = _run_score_raster_in_job_dir(job_dir, tif_path)
-    return jsonify(payload), status
-
-
-@app.route("/raster_scan/merge_score_upload", methods=["POST"])
-def raster_scan_merge_score_upload():
-    """
-    Upload split GEE exports: 41-band *_features.tif + 2-band *_distance.tif.
-    Merges to 43-band feature_stack.tif (same as server pipeline), then scores.
-    """
-    import time
-
-    from raster_scan_job import merge_feature_and_distance_tifs
-
-    if "features_tif" not in request.files or "distance_tif" not in request.files:
-        return jsonify(
-            {"ok": False, "error": "Need both file fields: features_tif (41 bands) and distance_tif (2 bands)."}
-        ), 400
-    ff = request.files["features_tif"]
-    df = request.files["distance_tif"]
-    if not ff or not ff.filename or not df or not df.filename:
-        return jsonify({"ok": False, "error": "Select both GeoTIFF files."}), 400
-    for name, label in ((ff.filename, "features"), (df.filename, "distance")):
-        n = (name or "").lower()
-        if not (n.endswith(".tif") or n.endswith(".tiff")):
-            return jsonify({"ok": False, "error": f"{label}: use .tif or .tiff"}), 400
-
-    sub = f"manual_{time.strftime('%Y%m%d_%H%M%S')}"
-    job_dir = OUTPUTS_DIR / "raster_scan" / sub
-    job_dir.mkdir(parents=True, exist_ok=True)
-    path_feat = job_dir / "feature_stack_features.tif"
-    path_dist = job_dir / "feature_stack_distance.tif"
-    path_merged = job_dir / "feature_stack.tif"
-    try:
-        ff.save(str(path_feat))
-        df.save(str(path_dist))
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
-
-    try:
-        merge_feature_and_distance_tifs(path_feat, path_dist, path_merged)
-    except Exception as e:
-        return jsonify({"ok": False, "error": f"Merge failed: {e}"}), 400
-
-    payload, status = _run_score_raster_in_job_dir(job_dir, path_merged)
     return jsonify(payload), status
 
 

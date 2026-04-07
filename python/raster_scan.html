@@ -33,21 +33,10 @@
     <h2 id="manual_heading">1. Score a GeoTIFF from Drive (manual download)</h2>
     <p class="hint">Use this when Earth Engine export finished but <strong>auto-download failed</strong>, or you exported from the Code Editor. Only local scoring runs (no GEE). Default upload limit is <strong>2&nbsp;GB per request</strong>; set <code>CEECOWS_MAX_UPLOAD_MB</code> (e.g. <code>4096</code>) and restart the app if you need more.</p>
 
-    <p class="hint"><strong>Option A — merged stack (43 bands)</strong></p>
-    <label for="manual_tif">Single <code>feature_stack.tif</code> (all bands)</label>
+    <label for="manual_tif">Multi-band <code>feature_stack.tif</code> from Earth Engine (full band stack)</label>
     <input type="file" id="manual_tif" accept=".tif,.tiff,image/tiff" />
     <div style="margin-top:10px;">
       <button type="button" id="btn_score_upload">Score this file</button>
-    </div>
-
-    <p class="hint" style="margin-top:16px;"><strong>Option B — split export from GEE (merge here)</strong></p>
-    <p class="hint">From the two-part export: <code>*_features.tif</code> (41 bands) + <code>*_dist.tif</code> (2 bands). The server merges them the same way as the automated pipeline, then scores.</p>
-    <label for="manual_features_tif">Features GeoTIFF (<code>*_features.tif</code>, 41 bands)</label>
-    <input type="file" id="manual_features_tif" accept=".tif,.tiff,image/tiff" />
-    <label for="manual_distance_tif">Distance GeoTIFF (<code>*_dist.tif</code>, 2 bands)</label>
-    <input type="file" id="manual_distance_tif" accept=".tif,.tiff,image/tiff" />
-    <div style="margin-top:10px;">
-      <button type="button" id="btn_merge_score_upload">Merge &amp; score</button>
     </div>
 
     <div id="manual_log" class="log" style="display:none; margin-top:10px;"></div>
@@ -63,7 +52,7 @@
 
   <label>Export resolution (meters)</label>
   <input type="number" id="scale_m" value="30" min="10" max="100" step="5" />
-  <p class="hint">30 m is faster and smaller; 10 m is closer to Sentinel-2 sampling. Large AOIs: the server downloads both GEE GeoTIFFs <strong>in parallel</strong> with <strong>128&nbsp;MB</strong> HTTP chunks by default (<code>CEECOWS_DRIVE_CHUNK_MB</code>).</p>
+  <p class="hint">30 m is faster and smaller; 10 m is closer to Sentinel-2 sampling. Large AOIs: Drive download uses <strong>128&nbsp;MB</strong> HTTP chunks by default (<code>CEECOWS_DRIVE_CHUNK_MB</code>).</p>
 
   <p>Use the polygon tool on the map, then start the job. After it finishes, <strong>click the map</strong> inside the AOI for SHAP (samples <code>feature_stack.tif</code> at that pixel).</p>
   <div id="map"></div>
@@ -282,39 +271,6 @@
           logEl.textContent = data.log || '(no log)';
           if (!data.ok) {
             logEl.textContent += '\n' + (data.error || 'Failed');
-            return;
-          }
-          setRasterOutputs(data);
-        })
-        .catch(function (e) {
-          btn.disabled = false;
-          logEl.textContent = 'Request failed: ' + e.message;
-        });
-    };
-
-    document.getElementById('btn_merge_score_upload').onclick = function () {
-      var fFeat = document.getElementById('manual_features_tif');
-      var fDist = document.getElementById('manual_distance_tif');
-      if (!fFeat.files || !fFeat.files.length || !fDist.files || !fDist.files.length) {
-        alert('Choose both files: *_features.tif and *_dist.tif from Drive.');
-        return;
-      }
-      var btn = document.getElementById('btn_merge_score_upload');
-      var logEl = document.getElementById('manual_log');
-      var fd = new FormData();
-      fd.append('features_tif', fFeat.files[0]);
-      fd.append('distance_tif', fDist.files[0]);
-      btn.disabled = true;
-      logEl.style.display = 'block';
-      logEl.textContent = 'Merging GeoTIFFs… then scoring (large rasters can take several minutes).';
-      fetch('/raster_scan/merge_score_upload', { method: 'POST', body: fd })
-        .then(fetchJsonOrExplain)
-        .then(function (data) {
-          btn.disabled = false;
-          logEl.textContent = data.log || '(no log)';
-          if (!data.ok) {
-            logEl.textContent += '\n' + (data.error || 'Failed');
-            if (data.log) logEl.textContent += '\n' + data.log;
             return;
           }
           setRasterOutputs(data);

@@ -11,9 +11,6 @@ var S2_CLOUD_THRESH = 30;
 var LOW_NDVI_THRESH = 0.2;
 var WETNESS_THRESH = 0;
 var SCALE_S1 = 10;
-/** GSW distance(): metric CRS + coarse scale — see gee_raster_export.py */
-var DIST_WATER_COMPUTE_SCALE_M = 50;
-var PROJ_DIST_METRIC = ee.Projection('EPSG:3857');
 var RADIUS_40 = 40;
 var RADIUS_75 = 75;
 var RADIUS_150 = 150;
@@ -78,19 +75,6 @@ var wetness_freq = wetnessFreqImg.focal_mean(RADIUS_150, 'circle', 'meters').ren
 
 var gsw = ee.Image('JRC/GSW1_4/GlobalSurfaceWater');
 var occurrence = gsw.select('occurrence');
-var seasonality = gsw.select('seasonality');
-var recurrence = gsw.select('recurrence');
-var distKernel = ee.Kernel.euclidean(7500, 'meters');
-var projS2 = s2Raw.select(0).projection();
-var permWater1 = occurrence.gte(99).unmask(0);
-var seasonalWater1 = recurrence.gt(0).or(seasonality.gt(0)).unmask(0);
-var permCoarse = permWater1.reproject({ crs: PROJ_DIST_METRIC, scale: DIST_WATER_COMPUTE_SCALE_M });
-var seasonalCoarse = seasonalWater1.reproject({ crs: PROJ_DIST_METRIC, scale: DIST_WATER_COMPUTE_SCALE_M });
-var distPermRaw = permCoarse.distance(distKernel).rename('dist_perm_water_m');
-var distSeasonalRaw = seasonalCoarse.distance(distKernel).rename('dist_seasonal_water_m');
-var dist_perm_water_m = distPermRaw.unmask(99999).reproject({ crs: projS2, scale: SCALE_S1 }).rename('dist_perm_water_m');
-var dist_seasonal_water_m = distSeasonalRaw.unmask(99999).reproject({ crs: projS2, scale: SCALE_S1 }).rename('dist_seasonal_water_m');
-
 var waterPersistImg = occurrence.rename('water_persist').unmask(0);
 var water_persist = waterPersistImg.focal_mean(RADIUS_150, 'circle', 'meters').rename('water_persist');
 
@@ -167,7 +151,7 @@ var featureImage = ee.Image.cat([
   nbr2_75_minus_40, nbr2_150_minus_75, nbr2_150_minus_40,
   s1_vv_150, s1_vh_150, s1_ratio_150,
   s1_vv_40, s1_vh_40, s1_ratio_40,
-  dist_perm_water_m, dist_seasonal_water_m, water_persist,
+  water_persist,
   elev_mean, slope_mean, tpi_mean, roughness_mean,
   lc_mode, lc_grass_frac, lc_wetland_frac, lc_cropland_frac, lc_tree_frac
 ]).clip(AOI).float();
