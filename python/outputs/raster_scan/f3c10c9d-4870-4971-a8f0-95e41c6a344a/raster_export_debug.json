@@ -1,0 +1,201 @@
+{
+  "ee_project": "research-survey-11aa2",
+  "drive_folder": "GEEFinal",
+  "preflight": {
+    "static_config": {
+      "gee_raster_export_py": "C:\\Users\\Harry\\Documents\\NW\\CeeCows_Tiles\\python\\gee_raster_export.py",
+      "scan_window": {
+        "start": "2024-04-25",
+        "end": "2024-12-30"
+      },
+      "s2_cloud_thresh": 30,
+      "wetness_thresh": 0,
+      "low_ndvi_thresh": 0.2,
+      "scale_s1_stack_m": 10,
+      "dist_water_kernel_radius_m": 7500,
+      "dist_water_compute_scale_m": 50,
+      "dist_water_prereproject_crs": "EPSG:3857",
+      "export_strategy": "split_two_tasks",
+      "export_task_a": "41-band stack at user scale_m (Sentinel-2 / SAR / DEM / LC)",
+      "export_task_b": "2-band water distance only, crs EPSG:3857, scale 50 m",
+      "merge": "local rasterio: warp distance bands to task A grid \u2192 43-band GeoTIFF",
+      "gee_kernel_limit_px": 512,
+      "focal_radii_m": {
+        "RADIUS_40": 40,
+        "RADIUS_75": 75,
+        "RADIUS_100": 100,
+        "RADIUS_150": 150,
+        "RADIUS_300": 300
+      },
+      "raster_band_names": [
+        "ndvi_med",
+        "ndre_med",
+        "savi_med",
+        "ndvi_p10",
+        "low_ndvi_frac",
+        "ndmi_med",
+        "ndwi_med",
+        "mndwi_med",
+        "wetness_freq",
+        "bsi_med",
+        "nbr2_med",
+        "ndvi_med_75",
+        "bsi_med_75",
+        "nbr2_med_75",
+        "nbr2_med_40",
+        "bsi_med_40",
+        "ndvi_med_300",
+        "ndvi_300_minus_150",
+        "ndvi_150_minus_75",
+        "bsi_75_minus_150",
+        "bsi_75_minus_40",
+        "bsi_150_minus_40",
+        "nbr2_75_minus_40",
+        "nbr2_150_minus_75",
+        "nbr2_150_minus_40",
+        "s1_vv_med_150m",
+        "s1_vh_med_150m",
+        "s1_vv_vh_ratio_150m",
+        "s1_vv_med_40m",
+        "s1_vh_med_40m",
+        "s1_vv_vh_ratio_40m",
+        "dist_perm_water_m",
+        "dist_seasonal_water_m",
+        "water_persist",
+        "elev_mean",
+        "slope_mean",
+        "tpi_mean",
+        "roughness_mean",
+        "lc_mode",
+        "lc_grass_frac",
+        "lc_wetland_frac",
+        "lc_cropland_frac",
+        "lc_tree_frac"
+      ],
+      "raster_band_count": 43
+    },
+    "export_request": {
+      "scale_m": 10.0,
+      "max_pixels": 10000000000000.0,
+      "file_format": "GeoTIFF"
+    },
+    "kernel_pixel_estimates": {
+      "euclidean_7500m_at_export_scale_px_radius": 750,
+      "euclidean_7500m_at_s2_stack_scale_px_radius": 750,
+      "euclidean_7500m_at_dist_prereproject_scale_px_radius": 150,
+      "compare_to_gee_limit": "Kernel width ~ 2*radius+1; if >> 512, GEE may reject."
+    },
+    "notes": [
+      "AOI size does not change per-pixel kernel width; huge AOIs only increase runtime/quota.",
+      "If you see 'Kernel is too large: 1501 pixels', the 7500 m distance kernel was likely evaluated at ~10 m \u2192 ~750 px radius.",
+      "distance() graphs are not sampled here via getInfo (can trigger the same error as Export)."
+    ],
+    "aoi": {
+      "type": "Polygon",
+      "bounds": {
+        "geodesic": false,
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              32.511292,
+              6.831692
+            ],
+            [
+              32.821655,
+              6.831692
+            ],
+            [
+              32.821655,
+              6.970752
+            ],
+            [
+              32.511292,
+              6.970752
+            ],
+            [
+              32.511292,
+              6.831692
+            ]
+          ]
+        ]
+      },
+      "area_m2": 529768322.95560324,
+      "centroid": {
+        "type": "Point",
+        "coordinates": [
+          32.66647349999998,
+          6.901243663959335
+        ]
+      }
+    },
+    "s2_median_composite_band0": {
+      "projection": {
+        "type": "Projection",
+        "crs": "EPSG:4326",
+        "transform": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    "jrc_gsw_occurrence_band0": {
+      "projection": {
+        "type": "Projection",
+        "crs": "EPSG:4326",
+        "transform": [
+          0.00026949458523585647,
+          0,
+          -180.00001488697754,
+          0,
+          -0.00026949458523585647,
+          84.00011474509029
+        ]
+      }
+    },
+    "perm_water_binary_reproject_only_no_distance": {
+      "description": "JRC perm water mask reprojected to EPSG:3857 before distance(); projection only",
+      "scale_m": 50,
+      "projection": {
+        "type": "Projection",
+        "crs": "EPSG:3857",
+        "transform": [
+          50,
+          0,
+          0,
+          0,
+          -50,
+          0
+        ]
+      }
+    }
+  },
+  "gee_task_status_after_start": {
+    "features": {
+      "state": "READY",
+      "description": "camp_raster_a8f93312a516_features",
+      "priority": 100,
+      "creation_timestamp_ms": 1775538076190,
+      "update_timestamp_ms": 1775538076190,
+      "start_timestamp_ms": 0,
+      "task_type": "EXPORT_IMAGE",
+      "id": "R4WVBXDCHELFOMBNA6SHHW4J",
+      "name": "projects/research-survey-11aa2/operations/R4WVBXDCHELFOMBNA6SHHW4J"
+    },
+    "distance": {
+      "state": "READY",
+      "description": "camp_raster_a8f93312a516_dist",
+      "priority": 100,
+      "creation_timestamp_ms": 1775538076602,
+      "update_timestamp_ms": 1775538076602,
+      "start_timestamp_ms": 0,
+      "task_type": "EXPORT_IMAGE",
+      "id": "VIMR6EH4WJEVDQBFIIIFNUJY",
+      "name": "projects/research-survey-11aa2/operations/VIMR6EH4WJEVDQBFIIIFNUJY"
+    }
+  }
+}

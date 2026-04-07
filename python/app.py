@@ -6,6 +6,7 @@ Barebones webapp to train and score the camp model without using the command lin
 """
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -19,6 +20,7 @@ import joblib
 from io import BytesIO
 
 from flask import Flask, request, jsonify, send_file, send_from_directory
+from werkzeug.exceptions import RequestEntityTooLarge
 
 # Paths relative to this file
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -39,8 +41,37 @@ UPLOADS_DIR.mkdir(exist_ok=True)
 OUTPUTS_DIR.mkdir(exist_ok=True)
 SCAN_RESULTS_DIR.mkdir(exist_ok=True)
 
+
+def _max_upload_bytes_from_env() -> int:
+    """Per-request body limit (one file or features+distance combined). Override: CEECOWS_MAX_UPLOAD_MB."""
+    raw = os.environ.get("CEECOWS_MAX_UPLOAD_MB") or os.environ.get("MAX_CONTENT_LENGTH_MB")
+    if raw:
+        try:
+            return int(float(raw.strip()) * 1024 * 1024)
+        except ValueError:
+            pass
+    return 2048 * 1024 * 1024  # 2 GB default — large GeoTIFFs + split-export pair
+
+
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 512 * 1024 * 1024  # allow large GeoTIFF uploads for raster score-from-file
+app.config["MAX_CONTENT_LENGTH"] = _max_upload_bytes_from_env()
+
+
+@app.errorhandler(RequestEntityTooLarge)
+def _handle_upload_too_large(_e):
+    """Werkzeug otherwise returns HTML for 413; the raster page expects JSON."""
+    mb = max(1, app.config["MAX_CONTENT_LENGTH"] // (1024 * 1024))
+    return jsonify(
+        {
+            "ok": False,
+            "error": (
+                f"Upload too large (max {mb} MB per request). "
+                "Set environment variable CEECOWS_MAX_UPLOAD_MB (e.g. 4096) and restart the app, "
+                "or reduce file size (tile AOI, coarser export). "
+                "If you use nginx/reverse proxy, raise its client_max_body_size too."
+            ),
+        }
+    ), 413
 
 
 def run_cmd(cmd: list[str], cwd: Path, timeout: int = 300) -> tuple[str, str, int]:
@@ -251,11 +282,22 @@ def _run_raster_scan_job(job_id: str, geometry: dict, project: str, scale_m: flo
             _raster_scan_jobs[job_id]["result"] = result
             if not result.get("ok"):
                 _raster_scan_jobs[job_id]["error"] = result.get("error")
+            if result.get("debug") is not None:
+                _raster_scan_jobs[job_id]["debug"] = result["debug"]
     except Exception as e:
         log_sink.append(f"Error: {e}")
+        dbg_path = SCRIPT_DIR / "outputs" / "raster_scan" / job_id / "raster_export_debug.json"
+        dbg = None
+        if dbg_path.is_file():
+            try:
+                dbg = json.loads(dbg_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
         with _jobs_lock:
             _raster_scan_jobs[job_id]["status"] = "error"
             _raster_scan_jobs[job_id]["error"] = str(e)
+            if dbg is not None:
+                _raster_scan_jobs[job_id]["debug"] = dbg
 
 
 @app.route("/raster_scan/run", methods=["POST"])
@@ -284,7 +326,7 @@ def raster_scan_run():
 
     job_id = str(uuid.uuid4())
     with _jobs_lock:
-        _raster_scan_jobs[job_id] = {"status": "running", "log": [], "result": None, "error": None}
+        _raster_scan_jobs[job_id] = {"status": "running", "log": [], "result": None, "error": None, "debug": None}
     thread = threading.Thread(
         target=_run_raster_scan_job,
         args=(job_id, geometry, resolved_project, scale_m),
@@ -306,7 +348,114 @@ def raster_scan_status(job_id):
         "log": list(job["log"]),
         "result": job.get("result"),
         "error": job.get("error"),
+        "debug": job.get("debug"),
     })
+
+
+@app.route("/raster_scan/diagnostics", methods=["POST"])
+def raster_scan_diagnostics():
+    """
+    Same body as /raster_scan/run (geometry, project, scale_m) but only runs EE preflight
+    diagnostics (projections, AOI stats, kernel pixel math). Does not start an export task.
+    """
+    import os
+
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        geometry = data.get("geometry")
+        project = (data.get("project") or "").strip() or None
+        scale_m = float(data.get("scale_m") or 30.0)
+    except Exception:
+        return jsonify({"ok": False, "error": "Invalid JSON"}), 400
+    if not geometry or not isinstance(geometry, dict):
+        return jsonify({"ok": False, "error": "Missing geometry (GeoJSON object)"}), 400
+
+    resolved_project = (
+        project
+        or os.environ.get("EARTHENGINE_PROJECT")
+        or os.environ.get("GOOGLE_CLOUD_PROJECT")
+        or DEFAULT_EE_PROJECT
+    )
+    try:
+        import ee
+
+        from gee_raster_export import collect_export_diagnostics, geometry_from_geojson, static_raster_export_config
+
+        ee.Initialize(project=resolved_project)
+        geom = geometry_from_geojson(geometry)
+        diag = collect_export_diagnostics(geom, scale_m)
+        static_cfg = static_raster_export_config()
+    except Exception as e:
+        try:
+            from gee_raster_export import static_raster_export_config as _sc
+
+            static_cfg = _sc()
+        except Exception:
+            static_cfg = None
+        return jsonify({"ok": False, "error": str(e), "static_config": static_cfg}), 500
+
+    return jsonify(
+        {
+            "ok": True,
+            "ee_project": resolved_project,
+            "scale_m": scale_m,
+            "static_config": static_cfg,
+            "preflight": diag,
+        }
+    )
+
+
+def _run_score_raster_in_job_dir(job_dir: Path, tif_path: Path) -> tuple[dict, int]:
+    """Run score_raster.py on tif_path; return (json_payload_dict, http_status)."""
+    model_path = OUTPUTS_DIR / "random_forest_model.joblib"
+    columns_path = OUTPUTS_DIR / "feature_columns.json"
+    if not model_path.is_file():
+        return ({"ok": False, "error": "Train the model first (outputs/random_forest_model.joblib missing)."}, 400)
+    if not columns_path.is_file():
+        return ({"ok": False, "error": "feature_columns.json missing. Train first."}, 400)
+
+    python_exe = sys.executable
+    cmd = [
+        python_exe,
+        str(SCRIPT_DIR / "score_raster.py"),
+        "--in_tif",
+        str(tif_path),
+        "--out_dir",
+        str(job_dir),
+        "--model",
+        str(model_path),
+        "--columns",
+        str(columns_path),
+    ]
+    stdout, stderr, code = run_cmd(cmd, SCRIPT_DIR, timeout=3600)
+    log = (stdout + "\n" + stderr).strip()
+
+    def rel(p: Path) -> str:
+        try:
+            return str(p.relative_to(SCRIPT_DIR))
+        except ValueError:
+            return str(p)
+
+    if code != 0:
+        return (
+            {"ok": False, "error": "score_raster failed", "log": log, "returncode": code},
+            200,
+        )
+
+    return (
+        {
+            "ok": True,
+            "log": log,
+            "job_dir": rel(job_dir),
+            "artifacts": {
+                "feature_tif": rel(tif_path),
+                "p_camp": rel(job_dir / "p_camp.tif"),
+                "camp_mask": rel(job_dir / "camp_mask.tif"),
+                "candidates_geojson": rel(job_dir / "candidates.geojson"),
+            },
+        },
+        200,
+    )
 
 
 @app.route("/raster_scan/score_upload", methods=["POST"])
@@ -335,49 +484,75 @@ def raster_scan_score_upload():
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 
-    model_path = OUTPUTS_DIR / "random_forest_model.joblib"
-    columns_path = OUTPUTS_DIR / "feature_columns.json"
-    if not model_path.is_file():
-        return jsonify({"ok": False, "error": "Train the model first (outputs/random_forest_model.joblib missing)."}), 400
-    if not columns_path.is_file():
-        return jsonify({"ok": False, "error": "feature_columns.json missing. Train first."}), 400
+    try:
+        import rasterio
 
-    python_exe = sys.executable
-    cmd = [
-        python_exe,
-        str(SCRIPT_DIR / "score_raster.py"),
-        "--in_tif",
-        str(tif_path),
-        "--out_dir",
-        str(job_dir),
-        "--model",
-        str(model_path),
-        "--columns",
-        str(columns_path),
-    ]
-    stdout, stderr, code = run_cmd(cmd, SCRIPT_DIR, timeout=3600)
-    log = (stdout + "\n" + stderr).strip()
+        from gee_raster_export import RASTER_BAND_NAMES
 
-    def rel(p: Path) -> str:
-        try:
-            return str(p.relative_to(SCRIPT_DIR))
-        except ValueError:
-            return str(p)
+        with rasterio.open(tif_path) as src:
+            n_bands = src.count
+        expected = len(RASTER_BAND_NAMES)
+        if n_bands != expected:
+            return jsonify(
+                {
+                    "ok": False,
+                    "error": (
+                        f"This GeoTIFF has {n_bands} bands; scoring expects {expected}. "
+                        "After the split GEE export, use the merged 43-band feature_stack.tif "
+                        "(or run the app pipeline so it merges *_features + *_distance). "
+                        "The *_features.tif file alone has only 41 bands."
+                    ),
+                }
+            ), 400
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"Could not read GeoTIFF bands: {e}"}), 400
 
-    if code != 0:
-        return jsonify({"ok": False, "error": "score_raster failed", "log": log, "returncode": code}), 200
+    payload, status = _run_score_raster_in_job_dir(job_dir, tif_path)
+    return jsonify(payload), status
 
-    return jsonify({
-        "ok": True,
-        "log": log,
-        "job_dir": rel(job_dir),
-        "artifacts": {
-            "feature_tif": rel(tif_path),
-            "p_camp": rel(job_dir / "p_camp.tif"),
-            "camp_mask": rel(job_dir / "camp_mask.tif"),
-            "candidates_geojson": rel(job_dir / "candidates.geojson"),
-        },
-    })
+
+@app.route("/raster_scan/merge_score_upload", methods=["POST"])
+def raster_scan_merge_score_upload():
+    """
+    Upload split GEE exports: 41-band *_features.tif + 2-band *_distance.tif.
+    Merges to 43-band feature_stack.tif (same as server pipeline), then scores.
+    """
+    import time
+
+    from raster_scan_job import merge_feature_and_distance_tifs
+
+    if "features_tif" not in request.files or "distance_tif" not in request.files:
+        return jsonify(
+            {"ok": False, "error": "Need both file fields: features_tif (41 bands) and distance_tif (2 bands)."}
+        ), 400
+    ff = request.files["features_tif"]
+    df = request.files["distance_tif"]
+    if not ff or not ff.filename or not df or not df.filename:
+        return jsonify({"ok": False, "error": "Select both GeoTIFF files."}), 400
+    for name, label in ((ff.filename, "features"), (df.filename, "distance")):
+        n = (name or "").lower()
+        if not (n.endswith(".tif") or n.endswith(".tiff")):
+            return jsonify({"ok": False, "error": f"{label}: use .tif or .tiff"}), 400
+
+    sub = f"manual_{time.strftime('%Y%m%d_%H%M%S')}"
+    job_dir = OUTPUTS_DIR / "raster_scan" / sub
+    job_dir.mkdir(parents=True, exist_ok=True)
+    path_feat = job_dir / "feature_stack_features.tif"
+    path_dist = job_dir / "feature_stack_distance.tif"
+    path_merged = job_dir / "feature_stack.tif"
+    try:
+        ff.save(str(path_feat))
+        df.save(str(path_dist))
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+    try:
+        merge_feature_and_distance_tifs(path_feat, path_dist, path_merged)
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"Merge failed: {e}"}), 400
+
+    payload, status = _run_score_raster_in_job_dir(job_dir, path_merged)
+    return jsonify(payload), status
 
 
 @app.route("/country_scan")

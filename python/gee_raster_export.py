@@ -6,7 +6,10 @@ Export: GeoTIFF to Drive. Dates and radii match 03_scan_aoi.js.
 """
 from __future__ import annotations
 
+import json
+import math
 import uuid
+from pathlib import Path
 
 import ee
 
@@ -17,12 +20,153 @@ S2_CLOUD_THRESH = 30
 LOW_NDVI_THRESH = 0.2
 WETNESS_THRESH = 0
 SCALE_S1 = 10
+# GSW distance() uses a 7500 m search radius. Kernel size in pixels must stay ≤512.
+# Reproject masks to Web Mercator at this scale (m) BEFORE distance(). Using S2's CRS for
+# that reproject can let EE fuse the graph and still evaluate distance at export scale (~10 m)
+# → ~1501 px kernel error. Metric CRS + reproject-back breaks fusion.
+DIST_WATER_COMPUTE_SCALE_M = 50
 RADIUS_40 = 40
 RADIUS_75 = 75
 RADIUS_150 = 150
 RADIUS_300 = 300
 RADIUS_100 = 100
 NO_DATA = -9999
+
+# GEE hard cap on neighborhood kernel width/height (pixels); distance/focal use this budget.
+GEE_KERNEL_LIMIT_PX = 512
+
+
+def geometry_from_geojson(g: dict) -> ee.Geometry:
+    """GeoJSON Geometry, Feature, or FeatureCollection → ee.Geometry."""
+    t = g.get("type")
+    if t == "Feature":
+        return ee.Geometry(g["geometry"])
+    if t == "FeatureCollection" and g.get("features"):
+        return ee.FeatureCollection(g["features"]).geometry()
+    return ee.Geometry(g)
+
+
+def static_raster_export_config() -> dict:
+    """No Earth Engine calls — safe to read anytime."""
+    return {
+        "gee_raster_export_py": str(Path(__file__).resolve()),
+        "scan_window": {"start": SCAN_START, "end": SCAN_END},
+        "s2_cloud_thresh": S2_CLOUD_THRESH,
+        "wetness_thresh": WETNESS_THRESH,
+        "low_ndvi_thresh": LOW_NDVI_THRESH,
+        "scale_s1_stack_m": SCALE_S1,
+        "dist_water_kernel_radius_m": 7500,
+        "dist_water_compute_scale_m": DIST_WATER_COMPUTE_SCALE_M,
+        "dist_water_prereproject_crs": "EPSG:3857",
+        "export_strategy": "split_two_tasks",
+        "export_task_a": f"{N_BANDS_WITHOUT_DISTANCE}-band stack at user scale_m (Sentinel-2 / SAR / DEM / LC)",
+        "export_task_b": f"2-band water distance only, crs EPSG:3857, scale {DIST_WATER_COMPUTE_SCALE_M} m",
+        "merge": "local rasterio: warp distance bands to task A grid → 43-band GeoTIFF",
+        "gee_kernel_limit_px": GEE_KERNEL_LIMIT_PX,
+        "focal_radii_m": {
+            "RADIUS_40": RADIUS_40,
+            "RADIUS_75": RADIUS_75,
+            "RADIUS_100": RADIUS_100,
+            "RADIUS_150": RADIUS_150,
+            "RADIUS_300": RADIUS_300,
+        },
+        "raster_band_names": list(RASTER_BAND_NAMES),
+        "raster_band_count": len(RASTER_BAND_NAMES),
+    }
+
+
+def collect_export_diagnostics(aoi_geom: ee.Geometry, scale_m: float) -> dict:
+    """
+    Live Earth Engine metadata for debugging exports (projections, AOI size, kernel math).
+    Does not call getInfo() on the full multi-band image or on distance() outputs — those can
+    hit the same server-side kernel limits as Export.
+    """
+    aoi_geom = ee.Geometry(aoi_geom)
+    scale_m = float(scale_m)
+    est = {
+        "euclidean_7500m_at_export_scale_px_radius": int(math.ceil(7500 / max(scale_m, 1e-9))),
+        "euclidean_7500m_at_s2_stack_scale_px_radius": int(math.ceil(7500 / max(float(SCALE_S1), 1e-9))),
+        "euclidean_7500m_at_dist_prereproject_scale_px_radius": int(
+            math.ceil(7500 / max(float(DIST_WATER_COMPUTE_SCALE_M), 1e-9))
+        ),
+        "compare_to_gee_limit": f"Kernel width ~ 2*radius+1; if >> {GEE_KERNEL_LIMIT_PX}, GEE may reject.",
+    }
+    out: dict = {
+        "static_config": static_raster_export_config(),
+        "export_request": {
+            "scale_m": scale_m,
+            "max_pixels": 1e13,
+            "file_format": "GeoTIFF",
+        },
+        "kernel_pixel_estimates": est,
+        "notes": [
+            "AOI size does not change per-pixel kernel width; huge AOIs only increase runtime/quota.",
+            "If you see 'Kernel is too large: 1501 pixels', the 7500 m distance kernel was likely evaluated at ~10 m → ~750 px radius.",
+            "distance() graphs are not sampled here via getInfo (can trigger the same error as Export).",
+        ],
+    }
+    errors: list[dict] = []
+
+    def _catch(step: str, fn):
+        try:
+            return fn()
+        except Exception as e:
+            errors.append({"step": step, "error": str(e)})
+            return {"error": str(e), "step": step}
+
+    out["aoi"] = _catch(
+        "aoi",
+        lambda: {
+            "type": aoi_geom.type().getInfo(),
+            "bounds": aoi_geom.bounds(1).getInfo(),
+            "area_m2": aoi_geom.area(1).getInfo(),
+            "centroid": aoi_geom.centroid(1).getInfo(),
+        },
+    )
+    out["s2_median_composite_band0"] = _catch(
+        "s2_projection",
+        lambda: {
+            "projection": _get_s2_composite(SCAN_START, SCAN_END)
+            .select(0)
+            .projection()
+            .getInfo(),
+        },
+    )
+    out["jrc_gsw_occurrence_band0"] = _catch(
+        "jrc_projection",
+        lambda: {
+            "projection": ee.Image("JRC/GSW1_4/GlobalSurfaceWater").select(0).projection().getInfo(),
+        },
+    )
+    out["perm_water_binary_reproject_only_no_distance"] = _catch(
+        "perm_reproject",
+        lambda: {
+            "description": "JRC perm water mask reprojected to EPSG:3857 before distance(); projection only",
+            "scale_m": DIST_WATER_COMPUTE_SCALE_M,
+            "projection": ee.Image("JRC/GSW1_4/GlobalSurfaceWater")
+            .select("occurrence")
+            .gte(99)
+            .unmask(0)
+            .reproject(crs=ee.Projection("EPSG:3857"), scale=DIST_WATER_COMPUTE_SCALE_M)
+            .select(0)
+            .projection()
+            .getInfo(),
+        },
+    )
+    if errors:
+        out["getinfo_errors"] = errors
+    return out
+
+
+def diagnostics_log_lines(diag: dict) -> list[str]:
+    """Human-readable lines for job log / console."""
+    lines = [
+        "--- raster export diagnostics (full JSON also in raster_export_debug.json) ---",
+        json.dumps(diag, indent=2, default=str),
+        "--- end diagnostics ---",
+    ]
+    return lines
+
 
 # Band order = 03_scan_aoi.js exportColumns (excluding grid_id, lon, lat)
 RASTER_BAND_NAMES = [
@@ -71,6 +215,10 @@ RASTER_BAND_NAMES = [
     "lc_tree_frac",
 ]
 
+N_FEATURE_BANDS_TOTAL = len(RASTER_BAND_NAMES)
+N_BANDS_WITHOUT_DISTANCE = N_FEATURE_BANDS_TOTAL - 2
+DIST_BAND_INDEX_0 = RASTER_BAND_NAMES.index("dist_perm_water_m")
+
 
 def _add_s2_indices(img):
     b = img.select(["B2", "B3", "B4", "B5", "B6", "B8", "B8A", "B11", "B12"])
@@ -117,9 +265,13 @@ def _get_wetness_freq(start, end):
     return wet_count.divide(count.max(1)).rename("wetness_freq").unmask(0)
 
 
-def build_feature_raster(aoi_geom: ee.Geometry) -> ee.Image:
+def build_split_feature_images(aoi_geom: ee.Geometry) -> tuple[ee.Image, ee.Image]:
     """
-    Multi-band image: same columns as 03_scan_aoi CSV (minus lon/lat/grid_id).
+    Two images for separate Earth Engine exports (avoids kernel fusion at 10 m on distance()):
+    - First: 41 bands (all predictors except the two water-distance bands), export at user scale (~10 m).
+    - Second: 2 bands (dist_perm_water_m, dist_seasonal_water_m) in EPSG:3857 at DIST_WATER_COMPUTE_SCALE_M.
+
+    Merge locally (rasterio) into one 43-band GeoTIFF before scoring.
     """
     aoi_geom = ee.Geometry(aoi_geom)
     k150 = ee.Kernel.circle(RADIUS_150, "meters")
@@ -151,12 +303,15 @@ def build_feature_raster(aoi_geom: ee.Geometry) -> ee.Image:
     seasonality = gsw.select("seasonality")
     recurrence = gsw.select("recurrence")
     dist_kernel = ee.Kernel.euclidean(7500, "meters")
+    proj_dist_metric = ee.Projection("EPSG:3857")
     perm_water1 = occurrence.gte(99).unmask(0)
-    dist_perm_water_raw = perm_water1.distance(dist_kernel).rename("dist_perm_water_m")
-    dist_perm = dist_perm_water_raw.unmask(99999).rename("dist_perm_water_m")
     seasonal_water1 = recurrence.gt(0).Or(seasonality.gt(0)).unmask(0)
-    dist_seasonal_water_raw = seasonal_water1.distance(dist_kernel).rename("dist_seasonal_water_m")
-    dist_seasonal = dist_seasonal_water_raw.unmask(99999).rename("dist_seasonal_water_m")
+    perm_coarse = perm_water1.reproject(crs=proj_dist_metric, scale=DIST_WATER_COMPUTE_SCALE_M)
+    seasonal_coarse = seasonal_water1.reproject(crs=proj_dist_metric, scale=DIST_WATER_COMPUTE_SCALE_M)
+    dist_perm_water_raw = perm_coarse.distance(dist_kernel).rename("dist_perm_water_m")
+    dist_seasonal_water_raw = seasonal_coarse.distance(dist_kernel).rename("dist_seasonal_water_m")
+    dist_perm_coarse = dist_perm_water_raw.unmask(99999).rename("dist_perm_water_m")
+    dist_seasonal_coarse = dist_seasonal_water_raw.unmask(99999).rename("dist_seasonal_water_m")
 
     water_persist_img = occurrence.rename("water_persist").unmask(0)
     water_persist = water_persist_img.focal_mean(RADIUS_150, "circle", "meters").rename("water_persist")
@@ -228,92 +383,106 @@ def build_feature_raster(aoi_geom: ee.Geometry) -> ee.Image:
     lc_crop = lc.eq(40).float().focal_mean(RADIUS_150, "circle", "meters").rename("lc_cropland_frac")
     lc_tree = lc.eq(10).float().focal_mean(RADIUS_150, "circle", "meters").rename("lc_tree_frac")
 
-    out = ee.Image.cat(
-        [
-            s2_150.select("ndvi_med"),
-            s2_150.select("ndre_med"),
-            s2_150.select("savi_med"),
-            ndvi_p10,
-            low_ndvi_frac,
-            s2_150.select("ndmi_med"),
-            s2_150.select("ndwi_med"),
-            s2_150.select("mndwi_med"),
-            wetness_freq,
-            s2_150.select("bsi_med"),
-            s2_150.select("nbr2_med"),
-            ndvi_med_75,
-            bsi_med_75,
-            nbr2_med_75,
-            nbr2_med_40,
-            bsi_med_40,
-            ndvi_med_300,
-            ndvi_300_minus_150,
-            ndvi_150_minus_75,
-            bsi_75_minus_150,
-            bsi_75_minus_40,
-            bsi_150_minus_40,
-            nbr2_75_minus_40,
-            nbr2_150_minus_75,
-            nbr2_150_minus_40,
-            s1_vv_150,
-            s1_vh_150,
-            s1_ratio_150,
-            s1_vv_40,
-            s1_vh_40,
-            s1_ratio_40,
-            dist_perm,
-            dist_seasonal,
-            water_persist,
-            elev_m,
-            slope_m,
-            tpi_m,
-            rough_m,
-            lc_mode,
-            lc_grass,
-            lc_wet,
-            lc_crop,
-            lc_tree,
-        ]
+    layers = [
+        s2_150.select("ndvi_med"),
+        s2_150.select("ndre_med"),
+        s2_150.select("savi_med"),
+        ndvi_p10,
+        low_ndvi_frac,
+        s2_150.select("ndmi_med"),
+        s2_150.select("ndwi_med"),
+        s2_150.select("mndwi_med"),
+        wetness_freq,
+        s2_150.select("bsi_med"),
+        s2_150.select("nbr2_med"),
+        ndvi_med_75,
+        bsi_med_75,
+        nbr2_med_75,
+        nbr2_med_40,
+        bsi_med_40,
+        ndvi_med_300,
+        ndvi_300_minus_150,
+        ndvi_150_minus_75,
+        bsi_75_minus_150,
+        bsi_75_minus_40,
+        bsi_150_minus_40,
+        nbr2_75_minus_40,
+        nbr2_150_minus_75,
+        nbr2_150_minus_40,
+        s1_vv_150,
+        s1_vh_150,
+        s1_ratio_150,
+        s1_vv_40,
+        s1_vh_40,
+        s1_ratio_40,
+        dist_perm_coarse,
+        dist_seasonal_coarse,
+        water_persist,
+        elev_m,
+        slope_m,
+        tpi_m,
+        rough_m,
+        lc_mode,
+        lc_grass,
+        lc_wet,
+        lc_crop,
+        lc_tree,
+    ]
+    features_only = ee.Image.cat(layers[:DIST_BAND_INDEX_0] + layers[DIST_BAND_INDEX_0 + 2 :])
+    distance_only = ee.Image.cat([layers[DIST_BAND_INDEX_0], layers[DIST_BAND_INDEX_0 + 1]])
+    return (
+        features_only.clip(aoi_geom).float(),
+        distance_only.clip(aoi_geom).float(),
     )
 
-    return out.clip(aoi_geom).float()
 
-
-def start_raster_export_task(
+def start_split_raster_export_tasks(
     aoi_geom: ee.Geometry,
     folder: str = "GEEFinal",
     description: str | None = None,
     scale_m: float = 30.0,
     file_prefix: str | None = None,
-) -> tuple[ee.batch.Task, str, str]:
+) -> tuple[tuple[ee.batch.Task, str, str], tuple[ee.batch.Task, str, str]]:
+    """
+    Two Drive exports: (1) 41-band stack at scale_m, (2) 2-band water distance at coarse 3857 scale.
+    """
     if description is None:
         description = f"camp_raster_{uuid.uuid4().hex[:12]}"
     if file_prefix is None:
         file_prefix = description
-    image = build_feature_raster(aoi_geom)
-    task = ee.batch.Export.image.toDrive(
-        image=image,
-        description=description[:100],
+    feats, dist_img = build_split_feature_images(aoi_geom)
+    desc_feat = f"{description}_features"[:100]
+    desc_dist = f"{description}_dist"[:100]
+    fp_feat = f"{file_prefix}_features"[:100]
+    fp_dist = f"{file_prefix}_dist"[:100]
+    task_feat = ee.batch.Export.image.toDrive(
+        image=feats,
+        description=desc_feat,
         folder=folder,
-        fileNamePrefix=file_prefix[:100],
+        fileNamePrefix=fp_feat,
         region=aoi_geom,
         scale=scale_m,
         maxPixels=1e13,
         fileFormat="GeoTIFF",
     )
-    return task, description, file_prefix
+    task_dist = ee.batch.Export.image.toDrive(
+        image=dist_img,
+        description=desc_dist,
+        folder=folder,
+        fileNamePrefix=fp_dist,
+        region=aoi_geom,
+        crs="EPSG:3857",
+        scale=DIST_WATER_COMPUTE_SCALE_M,
+        maxPixels=1e13,
+        fileFormat="GeoTIFF",
+    )
+    return (task_feat, desc_feat, fp_feat), (task_dist, desc_dist, fp_dist)
 
 
 def export_feature_raster_for_aoi_geojson(
     geojson: dict,
     folder: str = "GEEFinal",
     scale_m: float = 30.0,
-) -> tuple[ee.batch.Task, str, str]:
-    g = geojson
-    if g.get("type") == "Feature":
-        geom = ee.Geometry(g["geometry"])
-    elif g.get("type") == "FeatureCollection" and g.get("features"):
-        geom = ee.FeatureCollection(g["features"]).geometry()
-    else:
-        geom = ee.Geometry(g)
-    return start_raster_export_task(geom, folder=folder, scale_m=scale_m)
+) -> tuple[tuple[ee.batch.Task, str, str], tuple[ee.batch.Task, str, str]]:
+    geom = geometry_from_geojson(geojson)
+    return start_split_raster_export_tasks(geom, folder=folder, scale_m=scale_m)

@@ -31,12 +31,25 @@
 
   <section class="panel manual" aria-labelledby="manual_heading">
     <h2 id="manual_heading">1. Score a GeoTIFF from Drive (manual download)</h2>
-    <p class="hint">Use this when Earth Engine export finished but <strong>auto-download failed</strong>, or you exported from the Code Editor. Download the multi-band <code>.tif</code> from Drive, then upload it here — only local scoring runs (no GEE).</p>
-    <label for="manual_tif">Feature-stack GeoTIFF</label>
+    <p class="hint">Use this when Earth Engine export finished but <strong>auto-download failed</strong>, or you exported from the Code Editor. Only local scoring runs (no GEE). Default upload limit is <strong>2&nbsp;GB per request</strong>; set <code>CEECOWS_MAX_UPLOAD_MB</code> (e.g. <code>4096</code>) and restart the app if you need more.</p>
+
+    <p class="hint"><strong>Option A — merged stack (43 bands)</strong></p>
+    <label for="manual_tif">Single <code>feature_stack.tif</code> (all bands)</label>
     <input type="file" id="manual_tif" accept=".tif,.tiff,image/tiff" />
     <div style="margin-top:10px;">
       <button type="button" id="btn_score_upload">Score this file</button>
     </div>
+
+    <p class="hint" style="margin-top:16px;"><strong>Option B — split export from GEE (merge here)</strong></p>
+    <p class="hint">From the two-part export: <code>*_features.tif</code> (41 bands) + <code>*_dist.tif</code> (2 bands). The server merges them the same way as the automated pipeline, then scores.</p>
+    <label for="manual_features_tif">Features GeoTIFF (<code>*_features.tif</code>, 41 bands)</label>
+    <input type="file" id="manual_features_tif" accept=".tif,.tiff,image/tiff" />
+    <label for="manual_distance_tif">Distance GeoTIFF (<code>*_dist.tif</code>, 2 bands)</label>
+    <input type="file" id="manual_distance_tif" accept=".tif,.tiff,image/tiff" />
+    <div style="margin-top:10px;">
+      <button type="button" id="btn_merge_score_upload">Merge &amp; score</button>
+    </div>
+
     <div id="manual_log" class="log" style="display:none; margin-top:10px;"></div>
   </section>
 
@@ -76,6 +89,17 @@
   </div>
 
   <script>
+    function fetchJsonOrExplain(r) {
+      var ct = (r.headers.get('content-type') || '').toLowerCase();
+      if (ct.indexOf('application/json') !== -1) return r.json();
+      return r.text().then(function (t) {
+        throw new Error(
+          'HTTP ' + r.status + ' — server sent non-JSON. Often: upload over CEECOWS_MAX_UPLOAD_MB limit, wrong URL, or proxy. Snippet: ' +
+          t.replace(/\s+/g, ' ').slice(0, 280)
+        );
+      });
+    }
+
     (function initProjectField() {
       var PROJECT_KEY = 'ceecows_gee_project';
       var el = document.getElementById('project_id');
@@ -252,12 +276,45 @@
       logEl.style.display = 'block';
       logEl.textContent = 'Scoring… large rasters can take several minutes.';
       fetch('/raster_scan/score_upload', { method: 'POST', body: fd })
-        .then(function (r) { return r.json(); })
+        .then(fetchJsonOrExplain)
         .then(function (data) {
           btn.disabled = false;
           logEl.textContent = data.log || '(no log)';
           if (!data.ok) {
             logEl.textContent += '\n' + (data.error || 'Failed');
+            return;
+          }
+          setRasterOutputs(data);
+        })
+        .catch(function (e) {
+          btn.disabled = false;
+          logEl.textContent = 'Request failed: ' + e.message;
+        });
+    };
+
+    document.getElementById('btn_merge_score_upload').onclick = function () {
+      var fFeat = document.getElementById('manual_features_tif');
+      var fDist = document.getElementById('manual_distance_tif');
+      if (!fFeat.files || !fFeat.files.length || !fDist.files || !fDist.files.length) {
+        alert('Choose both files: *_features.tif and *_dist.tif from Drive.');
+        return;
+      }
+      var btn = document.getElementById('btn_merge_score_upload');
+      var logEl = document.getElementById('manual_log');
+      var fd = new FormData();
+      fd.append('features_tif', fFeat.files[0]);
+      fd.append('distance_tif', fDist.files[0]);
+      btn.disabled = true;
+      logEl.style.display = 'block';
+      logEl.textContent = 'Merging GeoTIFFs… then scoring (large rasters can take several minutes).';
+      fetch('/raster_scan/merge_score_upload', { method: 'POST', body: fd })
+        .then(fetchJsonOrExplain)
+        .then(function (data) {
+          btn.disabled = false;
+          logEl.textContent = data.log || '(no log)';
+          if (!data.ok) {
+            logEl.textContent += '\n' + (data.error || 'Failed');
+            if (data.log) logEl.textContent += '\n' + data.log;
             return;
           }
           setRasterOutputs(data);

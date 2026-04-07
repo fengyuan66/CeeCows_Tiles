@@ -19,6 +19,9 @@ var LOW_NDVI_THRESH = 0.2;
 var WETNESS_THRESH  = 0;
 var SCALE_S2 = 10;
 var SCALE_S1 = 10;
+/** GSW distance(): see gee_raster_export.py */
+var DIST_WATER_COMPUTE_SCALE_M = 50;
+var PROJ_DIST_METRIC = ee.Projection('EPSG:3857');
 var RADIUS_40  = 40;
 var RADIUS_75  = 75;
 var RADIUS_150 = 150;
@@ -107,14 +110,17 @@ var occurrence = gsw.select('occurrence');
 var seasonality = gsw.select('seasonality');
 var recurrence = gsw.select('recurrence');
 var DIST_KERNEL = ee.Kernel.euclidean(7500, 'meters');
+var projS2 = s2Img.select(0).projection();
 var permWater1 = occurrence.gte(99).unmask(0);
-var distPermWaterRaw = permWater1.distance(DIST_KERNEL).rename('dist_perm_water_m');
-var distPermWater = distPermWaterRaw.unmask(99999);
-var distPermMasked = distPermWaterRaw.mask().not().unmask(0).rename('dist_perm_masked');
 var seasonalWater1 = recurrence.gt(0).or(seasonality.gt(0)).unmask(0);
-var distSeasonalWaterRaw = seasonalWater1.distance(DIST_KERNEL).rename('dist_seasonal_water_m');
-var distSeasonalWater = distSeasonalWaterRaw.unmask(99999);
-var distSeasonalMasked = distSeasonalWaterRaw.mask().not().unmask(0).rename('dist_seasonal_masked');
+var permCoarse = permWater1.reproject({ crs: PROJ_DIST_METRIC, scale: DIST_WATER_COMPUTE_SCALE_M });
+var seasonalCoarse = seasonalWater1.reproject({ crs: PROJ_DIST_METRIC, scale: DIST_WATER_COMPUTE_SCALE_M });
+var distPermWaterRaw = permCoarse.distance(DIST_KERNEL).rename('dist_perm_water_m');
+var distSeasonalWaterRaw = seasonalCoarse.distance(DIST_KERNEL).rename('dist_seasonal_water_m');
+var distPermWater = distPermWaterRaw.unmask(99999).reproject({ crs: projS2, scale: SCALE_S2 });
+var distPermMasked = distPermWaterRaw.mask().not().unmask(0).reproject({ crs: projS2, scale: SCALE_S2 }).rename('dist_perm_masked');
+var distSeasonalWater = distSeasonalWaterRaw.unmask(99999).reproject({ crs: projS2, scale: SCALE_S2 });
+var distSeasonalMasked = distSeasonalWaterRaw.mask().not().unmask(0).reproject({ crs: projS2, scale: SCALE_S2 }).rename('dist_seasonal_masked');
 var waterPersistImg = occurrence.rename('water_persist').unmask(0);
 
 // ============== DEM (identical to Step 1) ==============

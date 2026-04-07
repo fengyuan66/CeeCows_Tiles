@@ -15,6 +15,9 @@ var LOW_NDVI_THRESH = 0.2;
 var WETNESS_THRESH  = 0;      // NDWI or MNDWI > this for wetness_freq
 var SCALE_S2 = 10;
 var SCALE_S1 = 10;
+/** GSW distance(): metric CRS + coarse scale — see gee_raster_export.py */
+var DIST_WATER_COMPUTE_SCALE_M = 50;
+var PROJ_DIST_METRIC = ee.Projection('EPSG:3857');
 var RADIUS_40  = 40;   // tight core (NBR2/BSI/SAR fine-scale)
 var RADIUS_75  = 75;   // core (NDVI/BSI/NBR2)
 var RADIUS_150 = 150;  // primary optical + SAR
@@ -169,18 +172,19 @@ var occurrence = gsw.select('occurrence');
 var seasonality = gsw.select('seasonality');
 var recurrence = gsw.select('recurrence');
 
-// Permanent water: high occurrence (e.g. >99%). Kernel radius must fit GEE 512-pixel limit (~7.5 km at 30m).
+// Permanent water: high occurrence (e.g. >99%). Distance on 30 m grid avoids 512-px kernel error at 10 m export.
 var DIST_KERNEL = ee.Kernel.euclidean(7500, 'meters');
+var projS2 = s2Img.select(0).projection();
 var permWater1 = occurrence.gte(99).unmask(0);  // 1 at water, 0 elsewhere
-var distPermWaterRaw = permWater1.distance(DIST_KERNEL).rename('dist_perm_water_m');
-var distPermWater = distPermWaterRaw.unmask(99999);  // beyond 7.5 km -> 99999
-var distPermMasked = distPermWaterRaw.mask().not().unmask(0).rename('dist_perm_masked');  // 1 = beyond range
-
-// Seasonal water: any recurrence or seasonality
 var seasonalWater1 = recurrence.gt(0).or(seasonality.gt(0)).unmask(0);
-var distSeasonalWaterRaw = seasonalWater1.distance(DIST_KERNEL).rename('dist_seasonal_water_m');
-var distSeasonalWater = distSeasonalWaterRaw.unmask(99999);
-var distSeasonalMasked = distSeasonalWaterRaw.mask().not().unmask(0).rename('dist_seasonal_masked');
+var permCoarse = permWater1.reproject({ crs: PROJ_DIST_METRIC, scale: DIST_WATER_COMPUTE_SCALE_M });
+var seasonalCoarse = seasonalWater1.reproject({ crs: PROJ_DIST_METRIC, scale: DIST_WATER_COMPUTE_SCALE_M });
+var distPermWaterRaw = permCoarse.distance(DIST_KERNEL).rename('dist_perm_water_m');
+var distSeasonalWaterRaw = seasonalCoarse.distance(DIST_KERNEL).rename('dist_seasonal_water_m');
+var distPermWater = distPermWaterRaw.unmask(99999).reproject({ crs: projS2, scale: SCALE_S2 });  // beyond 7.5 km -> 99999
+var distPermMasked = distPermWaterRaw.mask().not().unmask(0).reproject({ crs: projS2, scale: SCALE_S2 }).rename('dist_perm_masked');  // 1 = beyond range
+var distSeasonalWater = distSeasonalWaterRaw.unmask(99999).reproject({ crs: projS2, scale: SCALE_S2 });
+var distSeasonalMasked = distSeasonalWaterRaw.mask().not().unmask(0).reproject({ crs: projS2, scale: SCALE_S2 }).rename('dist_seasonal_masked');
 
 // Water persistence in buffer: mean occurrence in 300m (0-100 scale). Unmask so no nulls.
 var waterPersistImg = occurrence.rename('water_persist').unmask(0);

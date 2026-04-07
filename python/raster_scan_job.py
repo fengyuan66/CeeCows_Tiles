@@ -3,6 +3,7 @@ Background job: GEE focal GeoTIFF export + Drive download + score_raster.py
 """
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import time
@@ -25,13 +26,77 @@ def _wait_for_task(task, timeout_seconds: int = 7200, poll_interval: int = 15, l
                 log.append(f"  GEE export completed ({int(time.time() - start)}s).")
             return True
         if state == "FAILED":
-            raise RuntimeError(f"GEE export failed: {status.get('error_message', status)}")
+            err_msg = status.get("error_message", status)
+            if log is not None:
+                log.append("  GEE task FAILED — full status (for debugging):")
+                try:
+                    log.append(json.dumps(status, indent=2, default=str))
+                except Exception:
+                    log.append(str(status))
+            raise RuntimeError(f"GEE export failed: {err_msg}")
         elapsed_min = int((time.time() - start) / 60)
         if log is not None and elapsed_min > last_log_min and elapsed_min > 0:
             last_log_min = elapsed_min
             log.append(f"  Waiting for GEE raster export... {elapsed_min} min elapsed.")
         time.sleep(poll_interval)
     raise TimeoutError(f"GEE export did not finish within {timeout_seconds}s")
+
+
+def merge_feature_and_distance_tifs(
+    features_tif: Path,
+    distance_tif: Path,
+    out_tif: Path,
+) -> None:
+    """
+    Combine 41-band export + 2-band coarse distance (EPSG:3857) into one 43-band stack
+    aligned to the features grid. Band order matches gee_raster_export.RASTER_BAND_NAMES.
+    """
+    import numpy as np
+    import rasterio
+    from rasterio.warp import reproject, Resampling
+
+    from gee_raster_export import DIST_BAND_INDEX_0, N_BANDS_WITHOUT_DISTANCE, RASTER_BAND_NAMES
+
+    with rasterio.open(features_tif) as base:
+        if base.count != N_BANDS_WITHOUT_DISTANCE:
+            raise ValueError(
+                f"Features GeoTIFF must have {N_BANDS_WITHOUT_DISTANCE} bands, got {base.count}"
+            )
+        stack = base.read()
+        profile = base.profile.copy()
+        transform = base.transform
+        crs = base.crs
+        h, w = base.height, base.width
+
+    with rasterio.open(distance_tif) as dist:
+        if dist.count != 2:
+            raise ValueError(f"Distance GeoTIFF must have 2 bands, got {dist.count}")
+        d1 = np.empty((h, w), dtype=np.float32)
+        d2 = np.empty((h, w), dtype=np.float32)
+        for dest, bidx in ((d1, 1), (d2, 2)):
+            reproject(
+                rasterio.band(dist, bidx),
+                dest,
+                src_transform=dist.transform,
+                src_crs=dist.crs,
+                dst_transform=transform,
+                dst_crs=crs,
+                resampling=Resampling.bilinear,
+            )
+
+    n_out = len(RASTER_BAND_NAMES)
+    out_arr = np.zeros((n_out, h, w), dtype=np.float32)
+    out_arr[:DIST_BAND_INDEX_0] = stack[:DIST_BAND_INDEX_0]
+    out_arr[DIST_BAND_INDEX_0] = d1
+    out_arr[DIST_BAND_INDEX_0 + 1] = d2
+    out_arr[DIST_BAND_INDEX_0 + 2 :] = stack[DIST_BAND_INDEX_0 :]
+
+    profile.update(count=n_out, dtype="float32", compress="deflate", tiled=True, BIGTIFF="IF_SAFER")
+    out_tif.parent.mkdir(parents=True, exist_ok=True)
+    with rasterio.open(out_tif, "w", **profile) as dst:
+        dst.write(out_arr)
+        for i, name in enumerate(RASTER_BAND_NAMES):
+            dst.set_band_description(i + 1, name)
 
 
 def download_geotiff_from_drive(file_prefix: str, folder_name: str, out_path: Path, log: list | None = None) -> bool:
@@ -130,7 +195,12 @@ def run_raster_scan_pipeline(
     """
     import ee
 
-    from gee_raster_export import export_feature_raster_for_aoi_geojson
+    from gee_raster_export import (
+        collect_export_diagnostics,
+        diagnostics_log_lines,
+        export_feature_raster_for_aoi_geojson,
+        geometry_from_geojson,
+    )
 
     def _log(msg: str) -> None:
         if log is not None:
@@ -139,22 +209,78 @@ def run_raster_scan_pipeline(
     job_dir.mkdir(parents=True, exist_ok=True)
     ee.Initialize(project=project)
 
-    _log("Starting GEE multi-band focal export (GeoTIFF)...")
-    task, description, file_prefix = export_feature_raster_for_aoi_geojson(
+    geom = geometry_from_geojson(geojson)
+    debug_bundle: dict = {"ee_project": project, "drive_folder": drive_folder}
+    try:
+        debug_bundle["preflight"] = collect_export_diagnostics(geom, scale_m)
+    except Exception as e:
+        debug_bundle["preflight"] = {"error": str(e)}
+    debug_path = job_dir / "raster_export_debug.json"
+    try:
+        debug_path.write_text(json.dumps(debug_bundle, indent=2, default=str), encoding="utf-8")
+        _log(f"Wrote {debug_path.relative_to(SCRIPT_DIR)}")
+    except Exception as e:
+        _log(f"  Could not write raster_export_debug.json: {e}")
+    for line in diagnostics_log_lines(debug_bundle.get("preflight", debug_bundle)):
+        _log(line)
+
+    _log("Starting GEE split export: (1) 41-band stack at scale_m (2) 2-band water distance at coarse scale...")
+    (task_feat, desc_feat, fp_feat), (task_dist, desc_dist, fp_dist) = export_feature_raster_for_aoi_geojson(
         geojson, folder=drive_folder, scale_m=scale_m
     )
-    task.start()
-    _log(f"Export task started: {description} (prefix: {file_prefix})")
-    _wait_for_task(task, log=log)
+    task_feat.start()
+    task_dist.start()
+    _log(f"Export task A (features): {desc_feat} (prefix: {fp_feat})")
+    _log(f"Export task B (distance): {desc_dist} (prefix: {fp_dist})")
+    try:
+        debug_bundle["gee_task_status_after_start"] = {
+            "features": task_feat.status(),
+            "distance": task_dist.status(),
+        }
+        debug_path.write_text(json.dumps(debug_bundle, indent=2, default=str), encoding="utf-8")
+    except Exception as e:
+        _log(f"  (debug) Could not read task.status after start: {e}")
+    try:
+        _wait_for_task(task_feat, log=log)
+        _wait_for_task(task_dist, log=log)
+    except Exception:
+        try:
+            debug_bundle["gee_task_status_on_failure"] = {
+                "features": task_feat.status(),
+                "distance": task_dist.status(),
+            }
+            debug_path.write_text(json.dumps(debug_bundle, indent=2, default=str), encoding="utf-8")
+        except Exception:
+            pass
+        raise
 
+    tif_features = job_dir / "feature_stack_features.tif"
+    tif_distance = job_dir / "feature_stack_distance.tif"
     tif_path = job_dir / "feature_stack.tif"
-    _log("Downloading GeoTIFF from Google Drive...")
-    if not download_geotiff_from_drive(file_prefix, drive_folder, tif_path, log=log):
+    _log("Downloading GeoTIFFs from Google Drive...")
+    ok_a = download_geotiff_from_drive(fp_feat, drive_folder, tif_features, log=log)
+    ok_b = download_geotiff_from_drive(fp_dist, drive_folder, tif_distance, log=log)
+    if not ok_a or not ok_b:
         return {
             "ok": False,
-            "error": "Drive download failed. Export may still be in Drive — download the .tif manually into the job folder as feature_stack.tif and run score_raster.py.",
+            "error": "Drive download failed. Export may still be in Drive — download feature_stack_features.tif + feature_stack_distance.tif then merge into feature_stack.tif or run score_raster.py.",
             "job_dir": str(job_dir.relative_to(SCRIPT_DIR)),
-            "file_prefix": file_prefix,
+            "file_prefix_features": fp_feat,
+            "file_prefix_distance": fp_dist,
+            "debug": debug_bundle,
+            "debug_path": str(debug_path.relative_to(SCRIPT_DIR)),
+        }
+
+    _log("Merging 41-band + 2-band distance into feature_stack.tif...")
+    try:
+        merge_feature_and_distance_tifs(tif_features, tif_distance, tif_path)
+    except Exception as e:
+        return {
+            "ok": False,
+            "error": f"Merge failed: {e}",
+            "job_dir": str(job_dir.relative_to(SCRIPT_DIR)),
+            "debug": debug_bundle,
+            "debug_path": str(debug_path.relative_to(SCRIPT_DIR)),
         }
 
     model_path = OUTPUTS_DIR / "random_forest_model.joblib"
@@ -164,6 +290,8 @@ def run_raster_scan_pipeline(
             "ok": False,
             "error": "Train the model first (outputs/random_forest_model.joblib + feature_columns.json).",
             "job_dir": str(job_dir.relative_to(SCRIPT_DIR)),
+            "debug": debug_bundle,
+            "debug_path": str(debug_path.relative_to(SCRIPT_DIR)),
         }
 
     _log("Scoring raster with sklearn...")
@@ -186,6 +314,8 @@ def run_raster_scan_pipeline(
             "ok": False,
             "error": f"score_raster failed: {err[-2000:]}",
             "job_dir": str(job_dir.relative_to(SCRIPT_DIR)),
+            "debug": debug_bundle,
+            "debug_path": str(debug_path.relative_to(SCRIPT_DIR)),
         }
     if r.stdout:
         _log(r.stdout.strip()[-500:])
@@ -198,4 +328,6 @@ def run_raster_scan_pipeline(
             "camp_mask": str(job_dir.relative_to(SCRIPT_DIR) / "camp_mask.tif"),
             "candidates_geojson": str(job_dir.relative_to(SCRIPT_DIR) / "candidates.geojson"),
         },
+        "debug": debug_bundle,
+        "debug_path": str(debug_path.relative_to(SCRIPT_DIR)),
     }
