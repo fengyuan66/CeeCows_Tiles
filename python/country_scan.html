@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CeeCows – Country scan</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin></script>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, sans-serif; margin: 20px; max-width: 1000px; }
+    h1 { font-size: 1.3rem; }
+    h2 { font-size: 1.1rem; margin-top: 24px; border-bottom: 1px solid #ccc; padding-bottom: 4px; }
+    section { margin-bottom: 20px; }
+    .hint { font-size: 0.9rem; color: #666; margin-top: 4px; }
+    button { margin: 8px 8px 8px 0; padding: 8px 14px; cursor: pointer; }
+    #map { height: 480px; width: 100%; border: 1px solid #ccc; border-radius: 4px; }
+    .log { background: #f5f5f5; border: 1px solid #ddd; padding: 10px; font-family: monospace; font-size: 12px; white-space: pre-wrap; max-height: 240px; overflow: auto; margin-top: 8px; }
+    .links a { margin-right: 12px; }
+    .ok { color: #0a0; }
+    .err { color: #c00; }
+    .selected-count { font-weight: 600; }
+    .link-btn { background: none; border: none; padding: 0; color: #06c; cursor: pointer; text-decoration: underline; font-size: inherit; }
+  </style>
+</head>
+<body>
+  <h1>CeeCows – Country scan</h1>
+  <p><a href="/">← Train &amp; Score</a></p>
+
+  <section>
+    <p class="hint" style="margin-bottom:8px;">Google Cloud project ID (required, saved in browser):</p>
+    <input type="text" id="geeProject" placeholder="e.g. my-project-123" value="research-survey-11aa2" style="width:100%; max-width:320px; padding:8px;" title="Find it in Earth Engine Code Editor or Google Cloud Console" />
+  </section>
+
+  <section>
+    <h2>1. Select tiles</h2>
+    <p class="hint">Click tiles on the map (blue = selected). <span class="selected-count" id="selectedCount">0</span> selected.</p>
+    <div id="map"></div>
+    <div style="margin-top: 8px;">
+      <button type="button" id="btnClear">Clear selection</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. Run</h2>
+    <button type="button" id="btnRun">Run scan + score for selected tiles</button>
+    <p class="hint" style="margin-top:6px;">Exports each tile from GEE → auto-downloads from Drive → scores and merges. Download links appear below when done.</p>
+    <div id="runLog" class="log" style="display:none; margin-top:8px;"></div>
+    <div id="runLinks" class="links" style="margin-top:8px;"></div>
+  </section>
+
+  <section id="scoreOnlySection">
+    <h2>Or: score &amp; merge existing CSVs</h2>
+    <p class="hint">Use this when you already have scan CSVs (e.g. predownloaded from Drive). No tile selection or GEE run needed.</p>
+    <label for="scoreOnlyRunDir">Run folder</label>
+    <input type="text" id="scoreOnlyRunDir" placeholder="e.g. outputs/country_scan/run_20260308_010648" style="width:100%; max-width:480px; padding:6px; margin-top:4px; margin-bottom:8px; display:block;" />
+    <p class="hint">Upload CSVs (folder or .zip). We detect tile IDs from filenames (e.g. <code>camp_scan_SS_39_109.csv</code>) and save as <code>scan_&lt;tile_id&gt;.csv</code> in the run folder.</p>
+    <div style="margin-top:6px;">
+      <input type="file" id="driveFolderInput" multiple accept=".csv,.zip" webkitdirectory directory style="margin-right:8px;" />
+      <button type="button" id="btnUploadAndScore">Upload CSVs &amp; run score &amp; merge</button>
+    </div>
+    <fieldset style="margin-top:10px;">
+      <legend>Prediction threshold for scoring</legend>
+      <label class="row">
+        <input type="radio" name="cs_threshold_mode" id="cs_th_mode_model" value="model" checked />
+        <span>Use trained threshold (from training step)</span>
+      </label>
+      <label class="row">
+        <input type="radio" name="cs_threshold_mode" id="cs_th_mode_custom" value="custom" />
+        <span>
+          Use custom constant:
+          <input type="number" id="cs_threshold_value" value="0.50" min="0" max="1" step="0.01" style="width:80px; margin-left:4px;" />
+          <span class="hint-inline">(lower = higher recall; higher = fewer false positives)</span>
+        </span>
+      </label>
+    </fieldset>
+    <p class="hint" style="margin-top:8px;">CSVs already in the run folder? <button type="button" id="btnScoreOnly" class="link-btn">Score &amp; merge only</button> (we detect <code>scan_*.csv</code> files automatically) <span id="scoreOnlyTileIdsHint"></span></p>
+    <div id="scoreOnlyLog" class="log" style="display:none; margin-top:8px;"></div>
+    <div id="scoreOnlyLinks" class="links" style="margin-top:8px;"></div>
+  </section>
+
+  <script>
+    (function() {
+      const map = L.map('map').setView([7.5, 30], 6);
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OSM' }).addTo(map);
+
+      let gridLayer = null;
+      const selectedIds = new Set();
+
+      function styleTile(feature, selected) {
+        return {
+          fillColor: selected ? '#2196F3' : '#e0e0e0',
+          fillOpacity: selected ? 0.5 : 0.25,
+          color: selected ? '#1565C0' : '#999',
+          weight: selected ? 2 : 1
+        };
+      }
+
+      function updateGridLayer(geojson) {
+        if (gridLayer) map.removeLayer(gridLayer);
+        gridLayer = L.geoJSON(geojson, {
+          style: function(feature) {
+            const id = feature.properties.tile_id;
+            return styleTile(feature, selectedIds.has(id));
+          },
+          onEachFeature: function(feature, layer) {
+            const id = feature.properties.tile_id;
+            layer.on('click', function() {
+              if (selectedIds.has(id)) selectedIds.delete(id);
+              else selectedIds.add(id);
+              layer.setStyle(styleTile(feature, selectedIds.has(id)));
+              document.getElementById('selectedCount').textContent = selectedIds.size;
+            });
+          }
+        }).addTo(map);
+      }
+
+      function showLog(text, isError) {
+        const el = document.getElementById('runLog');
+        el.style.display = 'block';
+        el.textContent = text;
+        el.className = 'log ' + (isError ? 'err' : 'ok');
+      }
+
+      function addLinks(artifacts) {
+        const el = document.getElementById('runLinks');
+        el.innerHTML = '';
+        if (!artifacts) return;
+        if (artifacts.combined_csv) {
+          const a = document.createElement('a');
+          a.href = '/download?path=' + encodeURIComponent(artifacts.combined_csv);
+          a.textContent = 'Download combined_results.csv';
+          a.download = 'combined_results.csv';
+          el.appendChild(a);
+        }
+        if (artifacts.combined_geojson) {
+          const a = document.createElement('a');
+          a.href = '/download?path=' + encodeURIComponent(artifacts.combined_geojson);
+          a.textContent = 'combined_results.geojson';
+          el.appendChild(a);
+        }
+        if (artifacts.detected_camps_csv) {
+          if (el.children.length) el.appendChild(document.createTextNode(' | '));
+          const a = document.createElement('a');
+          a.href = '/download?path=' + encodeURIComponent(artifacts.detected_camps_csv);
+          a.textContent = 'Download detected_camps.csv';
+          a.download = 'detected_camps.csv';
+          el.appendChild(a);
+        }
+        if (artifacts.detected_camps_geojson) {
+          el.appendChild(document.createTextNode(' '));
+          const a = document.createElement('a');
+          a.href = '/download?path=' + encodeURIComponent(artifacts.detected_camps_geojson);
+          a.textContent = 'detected_camps.geojson';
+          el.appendChild(a);
+        }
+        if (artifacts.camp_zones_geojson) {
+          if (el.children.length) el.appendChild(document.createTextNode(' | '));
+          const a = document.createElement('a');
+          a.href = '/download?path=' + encodeURIComponent(artifacts.camp_zones_geojson);
+          a.textContent = 'Camp zones (GeoJSON)';
+          a.download = 'combined_camp_zones.geojson';
+          el.appendChild(a);
+        }
+      }
+
+      document.getElementById('btnClear').onclick = function() {
+        selectedIds.clear();
+        document.getElementById('selectedCount').textContent = '0';
+        if (gridLayer && gridLayer.eachLayer) {
+          gridLayer.eachLayer(function(layer) {
+            if (layer.feature) layer.setStyle(styleTile(layer.feature, false));
+          });
+        }
+      };
+
+      const PROJECT_KEY = 'ceecows_gee_project';
+      const projectInput = document.getElementById('geeProject');
+      if (typeof localStorage !== 'undefined' && localStorage.getItem(PROJECT_KEY)) {
+        projectInput.value = localStorage.getItem(PROJECT_KEY);
+      }
+      // If still empty, keep the default from the input (e.g. research-survey-11aa2)
+      projectInput.addEventListener('change', function() { if (typeof localStorage !== 'undefined') localStorage.setItem(PROJECT_KEY, projectInput.value.trim()); });
+      projectInput.addEventListener('blur', function() { if (typeof localStorage !== 'undefined') localStorage.setItem(PROJECT_KEY, projectInput.value.trim()); });
+
+      document.getElementById('btnRun').onclick = async function() {
+        const ids = Array.from(selectedIds);
+        if (ids.length === 0) {
+          showLog('Select at least one tile on the map.', true);
+          return;
+        }
+        const project = projectInput.value.trim() || null;
+        if (!project) {
+          showLog('Enter your Google Cloud project ID at the top of the page (find it in Earth Engine Code Editor).', true);
+          return;
+        }
+        const btn = document.getElementById('btnRun');
+        btn.disabled = true;
+        showLog('Starting pipeline for ' + ids.length + ' tile(s)...', false);
+        document.getElementById('runLinks').innerHTML = '';
+
+        try {
+          const r = await fetch('/country_scan/run', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ tile_ids: ids, project: project || null })
+          });
+          const data = await r.json();
+          if (!data.ok || !data.job_id) {
+            showLog(data.error || 'Failed to start job', true);
+            btn.disabled = false;
+            return;
+          }
+          const jobId = data.job_id;
+          function poll() {
+            fetch('/country_scan/status/' + encodeURIComponent(jobId))
+              .then(function(res) { return res.json(); })
+              .then(function(s) {
+                if (s.log && s.log.length) showLog(s.log.join('\n'), s.status === 'error');
+                if (s.status === 'done') {
+                  if (s.result && s.result.log) showLog(s.result.log.join('\n'), !!s.result.error);
+                  if (s.result && s.result.combined_csv) addLinks(s.result);
+                  if (s.result && s.result.run_dir && ((s.result.error || '').indexOf('No tiles completed') !== -1 || (s.result.error || '').indexOf('Download failed') !== -1)) {
+                    document.getElementById('scoreOnlyRunDir').value = s.result.run_dir.replace(/\\/g, '/');
+                    document.getElementById('scoreOnlyTileIdsHint').textContent = '(from run) ' + ids.join(', ');
+                  }
+                  btn.disabled = false;
+                  return;
+                }
+                if (s.status === 'error') {
+                  showLog((s.log || []).join('\n') + (s.error ? '\n' + s.error : ''), true);
+                  btn.disabled = false;
+                  return;
+                }
+                setTimeout(poll, 2500);
+              })
+              .catch(function(e) {
+                showLog('Poll failed: ' + e.message, true);
+                btn.disabled = false;
+              });
+          }
+          setTimeout(poll, 500);
+        } catch (e) {
+          showLog('Request failed: ' + e.message, true);
+          btn.disabled = false;
+        }
+      };
+
+      async function doScoreOnly(runDir, tileIds) {
+        const logEl = document.getElementById('scoreOnlyLog');
+        const linksEl = document.getElementById('scoreOnlyLinks');
+        const thModeEl = document.querySelector('input[name="cs_threshold_mode"]:checked');
+        const thMode = thModeEl ? thModeEl.value : 'model';
+        const thVal = document.getElementById('cs_threshold_value').value;
+        const payload = { run_dir: runDir, tile_ids: tileIds };
+        if (thMode === 'custom') {
+          payload.threshold_mode = 'custom';
+          payload.threshold_value = thVal;
+        } else {
+          payload.threshold_mode = 'model';
+        }
+        const r = await fetch('/country_scan/score_only', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await r.json();
+        const logText = Array.isArray(data.log) ? data.log.join('\n') : (data.log || '');
+        logEl.textContent = data.error ? data.error + '\n\n' + logText : logText;
+        logEl.className = 'log ' + (data.error ? 'err' : 'ok');
+        linksEl.innerHTML = '';
+        if (data.ok && (data.combined_csv || data.detected_camps_csv || data.camp_zones_geojson)) {
+          if (data.combined_csv) {
+            const a1 = document.createElement('a');
+            a1.href = '/download?path=' + encodeURIComponent(data.combined_csv);
+            a1.textContent = 'Download combined_results.csv';
+            linksEl.appendChild(a1);
+            if (data.combined_geojson) {
+              linksEl.appendChild(document.createTextNode(' '));
+              const a2 = document.createElement('a');
+              a2.href = '/download?path=' + encodeURIComponent(data.combined_geojson);
+              a2.textContent = 'combined_results.geojson';
+              linksEl.appendChild(a2);
+            }
+          }
+          if (data.detected_camps_csv) {
+            if (linksEl.children.length) linksEl.appendChild(document.createTextNode(' | '));
+            const a3 = document.createElement('a');
+            a3.href = '/download?path=' + encodeURIComponent(data.detected_camps_csv);
+            a3.textContent = 'Download detected_camps.csv';
+            linksEl.appendChild(a3);
+            if (data.detected_camps_geojson) {
+              linksEl.appendChild(document.createTextNode(' '));
+              const a4 = document.createElement('a');
+              a4.href = '/download?path=' + encodeURIComponent(data.detected_camps_geojson);
+              a4.textContent = 'detected_camps.geojson';
+              linksEl.appendChild(a4);
+            }
+          }
+          if (data.camp_zones_geojson) {
+            if (linksEl.children.length) linksEl.appendChild(document.createTextNode(' | '));
+            const a5 = document.createElement('a');
+            a5.href = '/download?path=' + encodeURIComponent(data.camp_zones_geojson);
+            a5.textContent = 'Camp zones (GeoJSON)';
+            linksEl.appendChild(a5);
+          }
+        }
+        return data;
+      }
+
+      document.getElementById('btnUploadAndScore').onclick = async function() {
+        const runDir = document.getElementById('scoreOnlyRunDir').value.trim();
+        const input = document.getElementById('driveFolderInput');
+        if (!runDir) {
+          document.getElementById('scoreOnlyLog').style.display = 'block';
+          document.getElementById('scoreOnlyLog').textContent = 'Enter the run folder path first (e.g. from the run log above).';
+          document.getElementById('scoreOnlyLog').className = 'log err';
+          return;
+        }
+        if (!input.files || !input.files.length) {
+          document.getElementById('scoreOnlyLog').style.display = 'block';
+          document.getElementById('scoreOnlyLog').textContent = 'Select a folder or CSV files from your Drive download.';
+          document.getElementById('scoreOnlyLog').className = 'log err';
+          return;
+        }
+        const btn = document.getElementById('btnUploadAndScore');
+        btn.disabled = true;
+        const logEl = document.getElementById('scoreOnlyLog');
+        logEl.style.display = 'block';
+        logEl.textContent = 'Uploading ' + input.files.length + ' file(s)...';
+        logEl.className = 'log';
+        document.getElementById('scoreOnlyLinks').innerHTML = '';
+        try {
+          const fd = new FormData();
+          fd.append('run_dir', runDir);
+          for (let i = 0; i < input.files.length; i++) fd.append('files', input.files[i]);
+          const r = await fetch('/country_scan/upload_scan_csvs', { method: 'POST', body: fd });
+          const data = await r.json();
+          if (!data.ok) {
+            logEl.textContent = data.error + (data.skipped && data.skipped.length ? '\nSkipped: ' + data.skipped.join(', ') : '');
+            logEl.className = 'log err';
+            btn.disabled = false;
+            return;
+          }
+          logEl.textContent = 'Saved ' + data.tile_ids.length + ' CSV(s) as scan_<tile_id>.csv. Running score & merge...';
+          const scoreResult = await doScoreOnly(data.run_dir, data.tile_ids);
+          if (scoreResult.ok) window._lastTileIds = data.tile_ids;
+        } catch (e) {
+          logEl.textContent = 'Request failed: ' + e.message;
+          logEl.className = 'log err';
+        }
+        btn.disabled = false;
+      };
+
+      document.getElementById('btnScoreOnly').onclick = async function() {
+        const runDir = document.getElementById('scoreOnlyRunDir').value.trim();
+        if (!runDir) {
+          document.getElementById('scoreOnlyLog').style.display = 'block';
+          document.getElementById('scoreOnlyLog').textContent = 'Enter the run folder path (e.g. outputs/country_scan/run_YYYYMMDD_HHMMSS).';
+          document.getElementById('scoreOnlyLog').className = 'log err';
+          return;
+        }
+        const btn = document.getElementById('btnScoreOnly');
+        btn.disabled = true;
+        document.getElementById('scoreOnlyLog').style.display = 'block';
+        document.getElementById('scoreOnlyLog').textContent = 'Running scoring + merge (discovering scan_*.csv in folder)...';
+        document.getElementById('scoreOnlyLog').className = 'log';
+        document.getElementById('scoreOnlyLinks').innerHTML = '';
+        try {
+          await doScoreOnly(runDir, null);
+        } catch (e) {
+          document.getElementById('scoreOnlyLog').textContent = 'Request failed: ' + e.message;
+          document.getElementById('scoreOnlyLog').className = 'log err';
+        }
+        btn.disabled = false;
+      };
+
+      fetch('/country_scan/grid')
+        .then(function(r) { return r.json(); })
+        .then(function(geojson) {
+          updateGridLayer(geojson);
+        })
+        .catch(function(e) {
+          showLog('Failed to load grid: ' + e.message, true);
+        });
+    })();
+  </script>
+</body>
+</html>

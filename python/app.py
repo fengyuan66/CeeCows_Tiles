@@ -1,0 +1,652 @@
+"""
+Barebones webapp to train and score the camp model without using the command line.
+- Train: upload training CSV → runs 02_train_model.py → outputs model, feature_columns, feature_importances.
+- Score: upload scan CSV (+ optional model/columns) → runs 03_score_aoi.py → outputs scored grid + top candidates.
+- Country scan: run pipeline in background; poll /country_scan/status/<job_id> for live log.
+"""
+
+import json
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+
+import joblib
+
+from flask import Flask, request, jsonify, send_from_directory
+
+# Paths relative to this file
+SCRIPT_DIR = Path(__file__).resolve().parent
+UPLOADS_DIR = SCRIPT_DIR / "uploads"
+OUTPUTS_DIR = SCRIPT_DIR / "outputs"
+SCAN_RESULTS_DIR = OUTPUTS_DIR / "scan_results"
+
+# Background jobs for country scan: job_id -> { "status": "running"|"done"|"error", "log": [], "result": {}|None, "error": str|None }
+_country_scan_jobs = {}
+# Focal raster export + score jobs
+_raster_scan_jobs = {}
+_jobs_lock = threading.Lock()
+
+UPLOADS_DIR.mkdir(exist_ok=True)
+OUTPUTS_DIR.mkdir(exist_ok=True)
+SCAN_RESULTS_DIR.mkdir(exist_ok=True)
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024  # 100 MB
+
+
+def run_cmd(cmd: list[str], cwd: Path, timeout: int = 300) -> tuple[str, str, int]:
+    """Run command, return (stdout, stderr, returncode)."""
+    try:
+        r = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return (r.stdout or "", r.stderr or "", r.returncode)
+    except subprocess.TimeoutExpired:
+        return ("", "Process timed out.", -1)
+    except Exception as e:
+        return ("", str(e), -1)
+
+
+@app.route("/")
+def index():
+    r = send_from_directory(SCRIPT_DIR, "index.html")
+    # Prevent caching so button handlers and fixes always load
+    r.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    r.headers["Pragma"] = "no-cache"
+    r.headers["Expires"] = "0"
+    return r
+
+
+@app.route("/train", methods=["POST"])
+def train():
+    """Run training: expect 'training_csv' file. Saves to uploads/training.csv and runs 02_train_model.py."""
+    if "training_csv" not in request.files:
+        return jsonify({"ok": False, "error": "Missing file: training_csv"}), 400
+    f = request.files["training_csv"]
+    if not f.filename:
+        return jsonify({"ok": False, "error": "No file selected"}), 400
+    csv_path = UPLOADS_DIR / "training.csv"
+    try:
+        f.save(str(csv_path))
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+    if not csv_path.is_file():
+        return jsonify({"ok": False, "error": "Failed to save file"}), 500
+
+    threshold_mode = (request.form.get("threshold_mode") or "auto").strip().lower()
+    threshold_value = (request.form.get("threshold_value") or "").strip()
+
+    test_csv_path = None
+    if "test_csv" in request.files and request.files["test_csv"].filename:
+        tf = request.files["test_csv"]
+        test_csv_path = UPLOADS_DIR / "test.csv"
+        tf.save(str(test_csv_path))
+
+    python_exe = sys.executable
+    cmd = [python_exe, str(SCRIPT_DIR / "02_train_model.py"), "--csv", str(csv_path)]
+    if threshold_mode in ("auto", "constant"):
+        cmd.extend(["--threshold_mode", threshold_mode])
+    if threshold_mode == "constant" and threshold_value:
+        try:
+            t = float(threshold_value)
+            if 0.0 <= t <= 1.0:
+                cmd.extend(["--threshold_value", str(t)])
+        except ValueError:
+            pass
+    if test_csv_path and test_csv_path.is_file():
+        cmd.extend(["--test_csv", str(test_csv_path)])
+    stdout, stderr, code = run_cmd(cmd, SCRIPT_DIR)
+    log = (stdout + "\n" + stderr).strip()
+    if code != 0:
+        return jsonify({"ok": False, "log": log, "returncode": code}), 200
+
+    def rel(p):
+        return str(p.relative_to(SCRIPT_DIR)) if p.is_relative_to(SCRIPT_DIR) else str(p)
+    metrics = None
+    metrics_path = OUTPUTS_DIR / "train_metrics.json"
+    if metrics_path.is_file():
+        try:
+            metrics = json.loads(metrics_path.read_text())
+        except Exception:
+            pass
+    return jsonify({
+        "ok": True,
+        "log": log,
+        "artifacts": {
+            "model": rel(OUTPUTS_DIR / "random_forest_model.joblib"),
+            "feature_columns": rel(OUTPUTS_DIR / "feature_columns.json"),
+            "feature_importances": rel(OUTPUTS_DIR / "feature_importances.csv"),
+        },
+        "metrics": metrics,
+    })
+
+
+@app.route("/score", methods=["POST"])
+def score():
+    """Run scoring: expect 'scan_csv' file; optional 'model_file', 'columns_file'; form: top_pct, new_folder."""
+    if "scan_csv" not in request.files:
+        return jsonify({"ok": False, "error": "Missing file: scan_csv"}), 400
+    f = request.files["scan_csv"]
+    if not f.filename:
+        return jsonify({"ok": False, "error": "No file selected"}), 400
+    scan_path = UPLOADS_DIR / "scan.csv"
+    try:
+        f.save(str(scan_path))
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+    if not scan_path.is_file():
+        return jsonify({"ok": False, "error": "Failed to save file"}), 500
+
+    top_pct = request.form.get("top_pct", "10").strip()
+    try:
+        top_pct_f = float(top_pct)
+    except ValueError:
+        top_pct_f = 10.0
+    threshold_mode = (request.form.get("threshold_mode") or "model").strip().lower()
+    threshold_value = (request.form.get("threshold_value") or "").strip()
+    threshold_arg = None
+    if threshold_mode == "custom" and threshold_value:
+        try:
+            t = float(threshold_value)
+            if 0.0 <= t <= 1.0:
+                threshold_arg = t
+        except ValueError:
+            threshold_arg = None
+    use_new_folder = request.form.get("new_folder", "").strip().lower() in ("1", "true", "yes")
+    out_dir = SCAN_RESULTS_DIR
+    if use_new_folder:
+        import time
+        sub = f"run_{time.strftime('%Y%m%d_%H%M%S')}"
+        out_dir = SCAN_RESULTS_DIR / sub
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    model_path = OUTPUTS_DIR / "random_forest_model.joblib"
+    columns_path = OUTPUTS_DIR / "feature_columns.json"
+    if "model_file" in request.files and request.files["model_file"].filename:
+        fp = request.files["model_file"]
+        model_path = UPLOADS_DIR / "model.joblib"
+        fp.save(str(model_path))
+    if "columns_file" in request.files and request.files["columns_file"].filename:
+        fp = request.files["columns_file"]
+        columns_path = UPLOADS_DIR / "feature_columns.json"
+        fp.save(str(columns_path))
+
+    if not model_path.is_file():
+        return jsonify({"ok": False, "error": "Model file not found. Train first or upload a model."}), 400
+    if not columns_path.is_file():
+        return jsonify({"ok": False, "error": "Feature columns file not found. Train first or upload feature_columns.json."}), 400
+
+    python_exe = sys.executable
+    cmd = [
+        python_exe,
+        str(SCRIPT_DIR / "03_score_aoi.py"),
+        "--in_csv", str(scan_path),
+        "--model", str(model_path),
+        "--columns", str(columns_path),
+        "--top_pct", str(top_pct_f),
+        "--out_dir", str(out_dir),
+    ]
+    if threshold_arg is not None:
+        cmd.extend(["--threshold", str(threshold_arg)])
+    stdout, stderr, code = run_cmd(cmd, SCRIPT_DIR)
+    log = (stdout + "\n" + stderr).strip()
+    if code != 0:
+        return jsonify({"ok": False, "log": log, "returncode": code}), 200
+
+    def rel(p):
+        return str(p.relative_to(SCRIPT_DIR)) if p.is_relative_to(SCRIPT_DIR) else str(p)
+    return jsonify({
+        "ok": True,
+        "log": log,
+        "out_dir": str(out_dir),
+        "artifacts": {
+            "scored_grid_csv": rel(out_dir / "scored_grid.csv"),
+            "scored_grid_geojson": rel(out_dir / "scored_grid.geojson"),
+            "top_candidates_csv": rel(out_dir / "top_candidates.csv"),
+            "top_candidates_geojson": rel(out_dir / "top_candidates.geojson"),
+        },
+    })
+
+
+# ---------------------------------------------------------------------------
+# Country scan: automated tile-based GEE scan + scoring over South Sudan
+# ---------------------------------------------------------------------------
+
+@app.route("/raster_scan")
+def raster_scan_page():
+    """Focal GeoTIFF export + pixel-wise scoring (no grid gaps)."""
+    r = send_from_directory(SCRIPT_DIR, "raster_scan.html")
+    r.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    return r
+
+
+def _run_raster_scan_job(job_id: str, geometry: dict, project: str, scale_m: float) -> None:
+    log_sink = _raster_scan_jobs[job_id]["log"]
+    try:
+        from raster_scan_job import RASTER_SCAN_ROOT, run_raster_scan_pipeline
+
+        job_dir = RASTER_SCAN_ROOT / job_id
+        result = run_raster_scan_pipeline(
+            geojson=geometry,
+            project=project,
+            job_dir=job_dir,
+            scale_m=scale_m,
+            log=log_sink,
+        )
+        with _jobs_lock:
+            _raster_scan_jobs[job_id]["status"] = "done" if result.get("ok") else "error"
+            _raster_scan_jobs[job_id]["result"] = result
+            if not result.get("ok"):
+                _raster_scan_jobs[job_id]["error"] = result.get("error")
+    except Exception as e:
+        log_sink.append(f"Error: {e}")
+        with _jobs_lock:
+            _raster_scan_jobs[job_id]["status"] = "error"
+            _raster_scan_jobs[job_id]["error"] = str(e)
+
+
+@app.route("/raster_scan/run", methods=["POST"])
+def raster_scan_run():
+    """
+    JSON body: { "geometry": GeoJSON geometry object, "project": "gcp-project-id",
+                 "scale_m": optional export resolution in meters (default 30) }
+    """
+    import os
+
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        geometry = data.get("geometry")
+        project = (data.get("project") or "").strip() or None
+        scale_m = float(data.get("scale_m") or 30.0)
+    except Exception:
+        return jsonify({"ok": False, "error": "Invalid JSON", "log": []}), 400
+    if not geometry or not isinstance(geometry, dict):
+        return jsonify({"ok": False, "error": "Missing geometry (GeoJSON object)", "log": []}), 400
+    resolved_project = project or os.environ.get("EARTHENGINE_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT")
+    if not resolved_project:
+        return jsonify({
+            "ok": False,
+            "error": "Set project (JSON body or EARTHENGINE_PROJECT).",
+            "log": [],
+        }), 400
+
+    job_id = str(uuid.uuid4())
+    with _jobs_lock:
+        _raster_scan_jobs[job_id] = {"status": "running", "log": [], "result": None, "error": None}
+    thread = threading.Thread(
+        target=_run_raster_scan_job,
+        args=(job_id, geometry, resolved_project, scale_m),
+    )
+    thread.daemon = True
+    thread.start()
+    return jsonify({"ok": True, "job_id": job_id})
+
+
+@app.route("/raster_scan/status/<job_id>")
+def raster_scan_status(job_id):
+    with _jobs_lock:
+        job = _raster_scan_jobs.get(job_id)
+    if not job:
+        return jsonify({"ok": False, "error": "Unknown job_id", "status": None, "log": []}), 404
+    return jsonify({
+        "ok": True,
+        "status": job["status"],
+        "log": list(job["log"]),
+        "result": job.get("result"),
+        "error": job.get("error"),
+    })
+
+
+@app.route("/country_scan")
+def country_scan_page():
+    """Serve the country-scan UI (minimap + tile selection)."""
+    r = send_from_directory(SCRIPT_DIR, "country_scan.html")
+    r.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    return r
+
+
+@app.route("/country_scan/grid")
+def country_scan_grid():
+    """Return GeoJSON of South Sudan ~10 km tiles for the minimap."""
+    from country_scan.grid import grid_to_geojson
+    geojson = grid_to_geojson()
+    return jsonify(geojson)
+
+
+def _run_country_scan_job(job_id: str, tile_ids: list, project: str | None) -> None:
+    """Run the pipeline in the background; update _country_scan_jobs[job_id] with log and result."""
+    log_sink = _country_scan_jobs[job_id]["log"]
+    try:
+        from country_scan.run_scan import run_country_scan
+        model_path = OUTPUTS_DIR / "random_forest_model.joblib"
+        columns_path = OUTPUTS_DIR / "feature_columns.json"
+        result = run_country_scan(
+            tile_ids=tile_ids,
+            model_path=model_path,
+            columns_path=columns_path,
+            top_pct=10.0,
+            project=project,
+            log_sink=log_sink,
+        )
+        with _jobs_lock:
+            _country_scan_jobs[job_id]["status"] = "done"
+            _country_scan_jobs[job_id]["result"] = result
+    except Exception as e:
+        log_sink.append(f"Error: {e}")
+        with _jobs_lock:
+            _country_scan_jobs[job_id]["status"] = "error"
+            _country_scan_jobs[job_id]["error"] = str(e)
+
+
+@app.route("/country_scan/run", methods=["POST"])
+def country_scan_run():
+    """
+    Start pipeline for selected tiles in the background. Returns job_id; poll GET /country_scan/status/<job_id> for live log.
+    Expects JSON body: { "tile_ids": ["SS_0_0", ...], "project": "your-google-cloud-project-id" }.
+    Project is required (or set EARTHENGINE_PROJECT / GOOGLE_CLOUD_PROJECT in the environment).
+    """
+    import os
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        tile_ids = data.get("tile_ids") or []
+        project = (data.get("project") or "").strip() or None
+    except Exception:
+        return jsonify({"ok": False, "error": "Invalid JSON or missing tile_ids", "log": []}), 400
+    if not isinstance(tile_ids, list):
+        return jsonify({"ok": False, "error": "tile_ids must be a list", "log": []}), 400
+    if not tile_ids:
+        return jsonify({"ok": False, "error": "No tiles selected", "log": []}), 400
+    resolved_project = project or os.environ.get("EARTHENGINE_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT")
+    if not resolved_project:
+        return jsonify({
+            "ok": False,
+            "error": "Google Cloud project ID is required. Enter it in the box above (find it in Earth Engine Code Editor or Google Cloud Console), or set EARTHENGINE_PROJECT.",
+            "log": [],
+        }), 400
+
+    job_id = str(uuid.uuid4())
+    with _jobs_lock:
+        _country_scan_jobs[job_id] = {"status": "running", "log": [], "result": None, "error": None}
+    thread = threading.Thread(target=_run_country_scan_job, args=(job_id, tile_ids, resolved_project))
+    thread.daemon = True
+    thread.start()
+    return jsonify({"ok": True, "job_id": job_id})
+
+
+def _tile_id_from_filename(name: str) -> str | None:
+    """Extract tile_id (e.g. SS_39_109) from GEE export filename like camp_scan_SS_39_109.csv."""
+    import re
+    # Use basename in case path is included (e.g. from zip)
+    base = name.replace("\\", "/").split("/")[-1]
+    m = re.search(r"(SS_\d+_\d+)", base, re.IGNORECASE)
+    return m.group(1) if m else None
+
+
+@app.route("/country_scan/upload_scan_csvs", methods=["POST"])
+def country_scan_upload_scan_csvs():
+    """
+    Upload CSVs from a Drive folder (or a zip of it): accept multiple files or one .zip.
+    Extract tile_id from each filename (e.g. camp_scan_SS_39_109.csv -> SS_39_109),
+    save as run_dir/scan_<tile_id>.csv.
+    Form: run_dir (required), file(s) in request.files.
+    """
+    import zipfile
+
+    run_dir_str = (request.form.get("run_dir") or "").strip()
+    if not run_dir_str:
+        return jsonify({"ok": False, "error": "Missing run_dir", "tile_ids": []}), 400
+    run_dir = (SCRIPT_DIR / run_dir_str).resolve()
+    try:
+        run_dir.relative_to(SCRIPT_DIR)
+    except ValueError:
+        return jsonify({"ok": False, "error": "run_dir must be under project", "tile_ids": []}), 400
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    files = []
+    for key in request.files:
+        f = request.files.getlist(key) if request.files.getlist(key) else [request.files.get(key)]
+        for one in f:
+            if one and one.filename and one.filename.strip():
+                files.append(one)
+    if not files:
+        return jsonify({"ok": False, "error": "No files uploaded", "tile_ids": []}), 400
+
+    to_process = []
+    # If single .zip file, extract and use CSVs from inside
+    if len(files) == 1 and (files[0].filename or "").lower().endswith(".zip"):
+        try:
+            z = zipfile.ZipFile(files[0].stream, "r")
+            for info in z.infolist():
+                if info.filename.lower().endswith(".csv") and not info.is_dir():
+                    to_process.append((info.filename, z.read(info.filename)))
+            z.close()
+        except Exception as e:
+            return jsonify({"ok": False, "error": f"Failed to read zip: {e}", "tile_ids": []}), 400
+    else:
+        for f in files:
+            name = (f.filename or "").strip()
+            to_process.append((name, f))
+
+    if not to_process:
+        return jsonify({"ok": False, "error": "No CSV files found (or zip was empty)", "tile_ids": []}), 400
+
+    saved = []
+    skipped = []
+    for item in to_process:
+        name, content_or_file = item[0], item[1]
+        name = (name or "").strip().replace("\\", "/")
+        if not name.lower().endswith(".csv"):
+            skipped.append(name)
+            continue
+        tile_id = _tile_id_from_filename(name)
+        if not tile_id:
+            skipped.append(name)
+            continue
+        out_path = run_dir / f"scan_{tile_id}.csv"
+        try:
+            if hasattr(content_or_file, "read"):
+                out_path.write_bytes(content_or_file.read())
+            else:
+                out_path.write_bytes(content_or_file) if isinstance(content_or_file, bytes) else out_path.write_text(content_or_file, encoding="utf-8")
+            saved.append({"tile_id": tile_id, "from": name})
+        except Exception as e:
+            skipped.append(f"{name}: {e}")
+    if not saved:
+        return jsonify({
+            "ok": False,
+            "error": "No CSV had a recognizable tile_id (e.g. SS_39_109) in the filename. GEE exports are usually named like camp_scan_SS_39_109.csv",
+            "tile_ids": [],
+            "skipped": skipped,
+        }), 400
+    return jsonify({
+        "ok": True,
+        "run_dir": run_dir_str,
+        "tile_ids": [s["tile_id"] for s in saved],
+        "saved": saved,
+        "skipped": skipped[:10],
+    })
+
+
+def _discover_scan_tile_ids(run_dir: Path) -> list[str]:
+    """Find scan_<tile_id>.csv in run_dir and return list of tile_ids."""
+    import re
+    tile_ids = []
+    for p in run_dir.iterdir():
+        if p.is_file() and p.suffix.lower() == ".csv" and p.name.startswith("scan_"):
+            # scan_SS_39_109.csv -> SS_39_109
+            stem = p.stem  # scan_SS_39_109
+            if stem.startswith("scan_"):
+                tid = stem[5:]  # SS_39_109
+                if re.match(r"SS_\d+_\d+", tid, re.IGNORECASE):
+                    tile_ids.append(tid)
+    return sorted(tile_ids)
+
+
+@app.route("/country_scan/score_only", methods=["POST"])
+def country_scan_score_only():
+    """
+    Run scoring + merge only (no GEE). Expects JSON: { "run_dir": "outputs/country_scan/run_...", "tile_ids": optional }.
+    If tile_ids is omitted or empty, discovers them from run_dir (files scan_<tile_id>.csv).
+    """
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        run_dir_str = (data.get("run_dir") or "").strip()
+        tile_ids = data.get("tile_ids") if data.get("tile_ids") is not None else []
+        threshold_mode = (data.get("threshold_mode") or "model").strip().lower()
+        threshold_value = data.get("threshold_value")
+    except Exception:
+        return jsonify({"ok": False, "error": "Invalid JSON", "log": []}), 400
+    if not run_dir_str:
+        return jsonify({"ok": False, "error": "Missing run_dir", "log": []}), 400
+    run_dir = (SCRIPT_DIR / run_dir_str).resolve()
+    try:
+        run_dir.relative_to(SCRIPT_DIR)
+    except ValueError:
+        return jsonify({"ok": False, "error": "run_dir must be under project", "log": []}), 400
+    if not run_dir.is_dir():
+        return jsonify({"ok": False, "error": f"Folder not found: {run_dir}", "log": []}), 400
+    if not isinstance(tile_ids, list):
+        return jsonify({"ok": False, "error": "tile_ids must be a list", "log": []}), 400
+    # If no tile_ids given, discover from scan_<tile_id>.csv in run_dir
+    if not tile_ids:
+        tile_ids = _discover_scan_tile_ids(run_dir)
+    scan_csvs = {}
+    for tid in tile_ids:
+        p = run_dir / f"scan_{tid}.csv"
+        if p.is_file():
+            scan_csvs[tid] = p
+    if not scan_csvs:
+        return jsonify({
+            "ok": False,
+            "error": f"No scan_<tile_id>.csv files found in {run_dir}. Put CSVs named scan_SS_xx_yy.csv in that folder, or upload them above.",
+            "log": [],
+        }), 400
+    from country_scan.run_scan import run_country_scan
+    threshold = None
+    if threshold_mode == "custom" and threshold_value not in ("", None):
+        try:
+            t = float(threshold_value)
+            if 0.0 <= t <= 1.0:
+                threshold = t
+        except (TypeError, ValueError):
+            threshold = None
+    model_path = OUTPUTS_DIR / "random_forest_model.joblib"
+    columns_path = OUTPUTS_DIR / "feature_columns.json"
+    result = run_country_scan(
+        tile_ids=list(scan_csvs.keys()),
+        run_dir=run_dir,
+        model_path=model_path,
+        columns_path=columns_path,
+        top_pct=10.0,
+        skip_gee=True,
+        scan_csvs=scan_csvs,
+        threshold=threshold,
+    )
+    return jsonify(result)
+
+
+@app.route("/country_scan/status/<job_id>")
+def country_scan_status(job_id):
+    """Return current status and log for a country-scan job. Poll this for live progress."""
+    with _jobs_lock:
+        job = _country_scan_jobs.get(job_id)
+    if not job:
+        return jsonify({"ok": False, "error": "Unknown job_id", "status": None, "log": []}), 404
+    return jsonify({
+        "ok": True,
+        "status": job["status"],
+        "log": list(job["log"]),
+        "result": job.get("result"),
+        "error": job.get("error"),
+    })
+
+
+@app.route("/explain", methods=["POST"])
+def explain():
+    """
+    Return SHAP feature contributions for a single scored point.
+    Expects JSON: { "features": { "ndvi_med": 0.38, "bsi_med": 0.10, ... } }
+    Uses the current random_forest_model.joblib + feature_columns.json.
+    Returns: { "ok": true, "p_camp": float, "contributions": [{"feature": str, "shap": float}, ...] }
+    """
+    try:
+        import shap
+        import numpy as np
+    except ImportError:
+        return jsonify({"ok": False, "error": "shap not installed. Run: pip install shap"}), 500
+
+    data = request.get_json(force=True, silent=True) or {}
+    features_in = data.get("features")
+    if not features_in or not isinstance(features_in, dict):
+        return jsonify({"ok": False, "error": "Missing 'features' dict in request body"}), 400
+
+    model_path = OUTPUTS_DIR / "random_forest_model.joblib"
+    cols_path = OUTPUTS_DIR / "feature_columns.json"
+    if not model_path.is_file():
+        return jsonify({"ok": False, "error": "No trained model found. Train first."}), 400
+    if not cols_path.is_file():
+        return jsonify({"ok": False, "error": "feature_columns.json not found. Train first."}), 400
+
+    try:
+        bundle = joblib.load(model_path)
+        model = bundle["model"]
+        feature_cols = json.loads(cols_path.read_text())
+
+        row = [float(features_in.get(c, 0.0)) for c in feature_cols]
+        X = np.array([row])
+
+        explainer = shap.TreeExplainer(model)
+        shap_vals = explainer.shap_values(X)
+        # Newer shap returns Explanation object; older returns list/array
+        if hasattr(shap_vals, "values"):
+            # shap.Explanation: shape (n_samples, n_features, n_classes) or (n_samples, n_features)
+            arr = np.array(shap_vals.values)
+            if arr.ndim == 3:
+                sv = arr[0, :, 1]   # row 0, all features, class=1 (camp)
+            else:
+                sv = arr[0]
+        elif isinstance(shap_vals, list) and len(shap_vals) == 2:
+            sv = np.array(shap_vals[1][0])  # class=1 row 0
+        else:
+            sv = np.array(shap_vals[0])
+
+        sv = np.ravel(sv).astype(float)
+        p_camp = float(model.predict_proba(X)[0][1])
+
+        contributions = sorted(
+            [{"feature": feature_cols[i], "shap": float(sv[i])} for i in range(len(feature_cols))],
+            key=lambda x: abs(x["shap"]),
+            reverse=True,
+        )
+
+        return jsonify({"ok": True, "p_camp": p_camp, "contributions": contributions})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+@app.route("/download")
+def download():
+    """Serve a file from the project (outputs or uploads). Path must be under SCRIPT_DIR."""
+    path = request.args.get("path", "")
+    if not path:
+        return "Missing path", 400
+    # Resolve relative to SCRIPT_DIR so we don't escape the project
+    p = (SCRIPT_DIR / path).resolve()
+    try:
+        p.relative_to(SCRIPT_DIR)
+    except ValueError:
+        return "Forbidden", 403
+    if not p.is_file():
+        return "Not found", 404
+    return send_from_directory(p.parent, p.name, as_attachment=True)
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=True)

@@ -1,0 +1,591 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CeeCows – Train & Score</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin></script>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, sans-serif; margin: 20px; max-width: 900px; }
+    h1 { font-size: 1.3rem; }
+    h2 { font-size: 1.1rem; margin-top: 24px; border-bottom: 1px solid #ccc; padding-bottom: 4px; }
+    section { margin-bottom: 28px; }
+    label { display: block; margin: 8px 0 4px; font-weight: 500; }
+    input[type="file"] { margin: 4px 0; }
+    button { margin: 8px 8px 8px 0; padding: 8px 14px; cursor: pointer; }
+    .log { background: #f5f5f5; border: 1px solid #ddd; padding: 10px; font-family: monospace; font-size: 12px; white-space: pre-wrap; max-height: 320px; overflow: auto; margin-top: 8px; }
+    .links { margin-top: 8px; }
+    .links a { margin-right: 12px; }
+    .ok { color: #0a0; }
+    .err { color: #c00; }
+    .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .hint { font-size: 0.9rem; color: #666; margin-top: 2px; }
+    #minimap { height: 320px; width: 100%; max-width: 900px; border: 1px solid #ccc; margin-top: 8px; }
+    .minimap-placeholder { height: 320px; width: 100%; max-width: 900px; border: 1px solid #ccc; margin-top: 8px; display: flex; align-items: center; justify-content: center; color: #666; background: #f9f9f9; }
+    .spectrum-wrap { margin-top: 8px; max-width: 900px; }
+    .spectrum-wrap label { font-size: 0.85rem; margin-bottom: 4px; }
+    .spectrum-bar { height: 14px; width: 100%; border: 1px solid #999; border-radius: 3px; background: linear-gradient(to right, #c864dc 0%, #6490b4 50%, #e05020 100%); }
+    .spectrum-labels { display: flex; justify-content: space-between; font-size: 0.75rem; color: #555; margin-top: 2px; }
+    .dashboard-wrap { display: flex; gap: 20px; align-items: flex-start; margin-top: 12px; max-width: 100%; }
+    .dashboard-main { flex: 1; min-width: 0; }
+    .dashboard-sidebar { width: 280px; flex-shrink: 0; position: sticky; top: 16px; background: #fafafa; border: 1px solid #ddd; border-radius: 6px; padding: 14px; }
+    .dashboard-sidebar h3 { margin: 0 0 10px; font-size: 0.95rem; }
+    .f1-display { font-size: 1.8rem; font-weight: 700; color: #0a0; margin: 4px 0 12px; }
+    .metrics-list { font-size: 0.82rem; color: #444; margin-bottom: 14px; }
+    .metric-row { margin: 10px 0; padding: 6px 0; border-bottom: 1px solid #eee; }
+    .metric-row:last-child { border-bottom: none; }
+    .metric-name { font-weight: 600; color: #222; }
+    .metric-desc { font-size: 0.75rem; color: #666; margin: 2px 0 3px; }
+    .metric-value-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .metric-value { font-family: monospace; font-weight: 600; }
+    .metric-target { font-size: 0.7rem; color: #888; }
+    .metric-badge { font-size: 0.7rem; padding: 2px 6px; border-radius: 4px; font-weight: 600; }
+    .metric-badge.good { background: #d4edda; color: #155724; }
+    .metric-badge.ok { background: #fff3cd; color: #856404; }
+    .metric-badge.low { background: #f8d7da; color: #721c24; }
+    .metric-badge.na { background: #e2e3e5; color: #383d41; }
+    .confusion-matrix { border-collapse: collapse; font-size: 0.8rem; width: 100%; margin: 8px 0; }
+    .confusion-matrix th, .confusion-matrix td { border: 1px solid #999; padding: 6px 8px; text-align: center; }
+    .confusion-matrix th { background: #eee; }
+    .confusion-matrix .cell-tn { background: #e8f5e9; }
+    .confusion-matrix .cell-fp { background: #ffebee; }
+    .confusion-matrix .cell-fn { background: #fff3e0; }
+    .confusion-matrix .cell-tp { background: #e8f5e9; }
+    .pr-curve-wrap { margin-top: 12px; }
+    .pr-curve-wrap svg { display: block; width: 100%; height: 180px; }
+  </style>
+</head>
+<body>
+  <h1>CeeCows – Train & Score</h1>
+  <p>Drop in your files and run training or scoring without the command line. <a href="/country_scan">Country scan</a> (tile CSV scan) · <a href="/raster_scan">Raster scan</a> (focal GeoTIFF + per-pixel score, no grid gaps).</p>
+
+  <section>
+    <h2>PASTE_ROWS converter</h2>
+    <p class="hint">Paste positive (camp) and negative (non-camp) coordinates in the form <code>N: [lon, lat]</code> per line. Output is ready to paste into GEE <code>01_training_data_extraction.js</code> as <code>PASTE_ROWS</code>.</p>
+    <label>Positive (camp) coordinates</label>
+    <textarea id="paste_positive" rows="6" style="width:100%; max-width:600px; font-family:monospace; font-size:12px;" placeholder="151: [32.99696128048163, 6.8010209739628475]&#10;152: [33.005109661477256, 6.761444281288888]"></textarea>
+    <label>Negative (non-camp) coordinates</label>
+    <textarea id="paste_negative" rows="6" style="width:100%; max-width:600px; font-family:monospace; font-size:12px;" placeholder="1: [32.56205762461045, 6.644179128118676]&#10;2: [32.5251475356802, 6.753730888740248]"></textarea>
+    <div class="row">
+      <button type="button" id="btn_convert_paste">Convert to PASTE_ROWS</button>
+    </div>
+    <label>Output (copy into GEE script)</label>
+    <textarea id="paste_output" rows="12" readonly style="width:100%; max-width:600px; font-family:monospace; font-size:12px;" placeholder="Click Convert to generate..."></textarea>
+  </section>
+
+  <section>
+    <h2>1. Train model</h2>
+    <p class="hint">Upload the training CSV from GEE (Step 1). Outputs: <code>random_forest_model.joblib</code>, <code>feature_columns.json</code>, <code>feature_importances.csv</code>.</p>
+    <label>Training CSV (required)</label>
+    <input type="file" id="training_csv" accept=".csv" />
+    <label style="margin-top:8px; display:block;">
+      External test CSV (optional)
+      <span class="hint-inline"> — if provided, the model trains on <em>all</em> training rows and evaluates on this file instead of an internal split</span>
+    </label>
+    <input type="file" id="test_csv" accept=".csv" />
+    <fieldset style="margin-top:10px;">
+      <legend>Training evaluation threshold</legend>
+      <label class="row">
+        <input type="radio" name="train_threshold_mode" id="train_th_mode_auto" value="auto" checked />
+        <span>Optimize on train for max F1 (recommended)</span>
+      </label>
+      <label class="row">
+        <input type="radio" name="train_threshold_mode" id="train_th_mode_constant" value="constant" />
+        <span>
+          Use constant threshold:
+          <input type="number" id="train_threshold_value" value="0.50" min="0" max="1" step="0.01" style="width:80px; margin-left:4px;" />
+          <span class="hint-inline">(0–1, affects reported metrics only)</span>
+        </span>
+      </label>
+    </fieldset>
+    <div class="row">
+      <button type="button" id="btn_train">Run train</button>
+    </div>
+    <div id="train_log" class="log" style="display:none;"></div>
+    <div id="train_links" class="links"></div>
+    <div id="dashboard_section" style="display:none;">
+      <h3>Results dashboard</h3>
+      <div class="dashboard-wrap">
+        <div class="dashboard-main">
+          <div id="train_log_in_dashboard" class="log"></div>
+          <div id="train_links_in_dashboard" class="links"></div>
+        </div>
+        <div class="dashboard-sidebar">
+          <h3>Evaluation metrics</h3>
+          <div class="f1-display" id="f1_display">—</div>
+          <div class="metrics-list" id="metrics_list"></div>
+          <h3>Confusion matrix (Actual vs Predicted)</h3>
+          <table class="confusion-matrix" id="confusion_table">
+            <thead><tr><th></th><th>Pred: Non-camp</th><th>Pred: Camp</th></tr></thead>
+            <tbody id="confusion_body"></tbody>
+          </table>
+          <div class="pr-curve-wrap">
+            <h3>Precision–Recall curve</h3>
+            <p class="hint" style="margin:4px 0 6px;">Trade-off: missing camps (low recall) vs false positives (low precision).</p>
+            <svg id="pr_curve_svg" viewBox="0 0 260 180" preserveAspectRatio="xMidYMid meet"></svg>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. Score AOI (test model)</h2>
+    <p class="hint">Upload the scan CSV from GEE (03_scan_aoi). Optionally override model/feature columns. Uses last trained model if you don’t upload.</p>
+    <label>Scan CSV (required)</label>
+    <input type="file" id="scan_csv" accept=".csv" />
+    <label>Model (optional – uses last trained)</label>
+    <input type="file" id="model_file" accept=".joblib" />
+    <label>Feature columns (optional – uses last trained)</label>
+    <input type="file" id="columns_file" accept=".json" />
+    <label>Top % for candidates</label>
+    <input type="number" id="top_pct" value="10" min="1" max="100" step="1" />
+    <fieldset style="margin-top:10px;">
+      <legend>Prediction threshold (camp vs non-camp)</legend>
+      <label class="row">
+        <input type="radio" name="threshold_mode" id="th_mode_model" value="model" checked />
+        <span>Use trained threshold (max F1 on train set)</span>
+      </label>
+      <label class="row">
+        <input type="radio" name="threshold_mode" id="th_mode_custom" value="custom" />
+        <span>
+          Use custom constant:
+          <input type="number" id="threshold_value" value="0.50" min="0" max="1" step="0.01" style="width:80px; margin-left:4px;" />
+          <span class="hint-inline">(lower = higher recall, more false positives)</span>
+        </span>
+      </label>
+    </fieldset>
+    <label class="row">
+      <input type="checkbox" id="new_folder" />
+      <span>Create new output folder for this run (keeps previous results)</span>
+    </label>
+    <div class="row">
+      <button type="button" id="btn_score">Run score</button>
+    </div>
+    <div id="score_log" class="log" style="display:none;"></div>
+    <div id="score_links" class="links"></div>
+  </section>
+
+  <section>
+    <h2>Minimap</h2>
+    <p class="hint">Updates after each score: predicted camp likelihood (red = high, blue = low) over the scanned region. Use the layer control on the map to switch to satellite. <strong>Click any point</strong> to see why the model scored it that way.</p>
+    <div id="minimap_wrap">
+      <div id="minimap" style="display:none;"></div>
+      <div id="minimap_placeholder" class="minimap-placeholder">Run a score to see the map.</div>
+    </div>
+    <div class="spectrum-wrap" id="spectrum_wrap" style="display:none;">
+      <label>p(camp) reference</label>
+      <div class="spectrum-bar" title="Low (0) to high (1) camp probability"></div>
+      <div class="spectrum-labels"><span>0 (non-camp)</span><span>1 (camp)</span></div>
+    </div>
+
+    <!-- SHAP explanation panel -->
+    <div id="shap_panel" style="display:none; margin-top:16px; border:1px solid #ddd; border-radius:6px; padding:14px; background:#fafafa; max-width:560px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+        <strong id="shap_title">Why did the model score this point?</strong>
+        <button type="button" onclick="document.getElementById('shap_panel').style.display='none'" style="background:none;border:none;font-size:1.1rem;cursor:pointer;color:#888;">✕</button>
+      </div>
+      <div id="shap_loading" style="font-size:0.9rem;color:#888;">Computing…</div>
+      <div id="shap_content" style="display:none;">
+        <p id="shap_prob" style="margin:4px 0 10px; font-size:0.9rem;"></p>
+        <p style="font-size:0.8rem;color:#666;margin:0 0 6px;">Bar length = how much each feature pushed the score <span style="color:#c44;">toward camp ▶</span> or <span style="color:#26a;">away ◀</span></p>
+        <div id="shap_bars"></div>
+      </div>
+      <div id="shap_error" style="display:none; color:#c00; font-size:0.9rem;"></div>
+    </div>
+  </section>
+
+  <script>
+    function dlPath(path) {
+      if (!path) return '#';
+      const base = window.location.origin + window.location.pathname.replace(/\/?index\.html?$/, '');
+      return base + '/download?path=' + encodeURIComponent(path);
+    }
+    function showTrainLog(text, isErr) {
+      const el = document.getElementById('train_log');
+      el.textContent = text || '(no output)';
+      el.style.display = 'block';
+      el.className = 'log ' + (isErr ? 'err' : 'ok');
+    }
+    function showScoreLog(text, isErr) {
+      const el = document.getElementById('score_log');
+      el.textContent = text || '(no output)';
+      el.style.display = 'block';
+      el.className = 'log ' + (isErr ? 'err' : 'ok');
+    }
+    function addLinks(containerId, artifacts) {
+      const el = document.getElementById(containerId);
+      el.innerHTML = '';
+      if (!artifacts) return;
+      for (const [label, path] of Object.entries(artifacts)) {
+        const a = document.createElement('a');
+        a.href = dlPath(path);
+        a.download = path.split(/[/\\]/).pop();
+        a.textContent = label;
+        el.appendChild(a);
+      }
+    }
+
+    function renderResultsDashboard(metrics, logText, artifacts) {
+      document.getElementById('dashboard_section').style.display = 'block';
+      document.getElementById('train_log').style.display = 'none';
+      document.getElementById('train_links').innerHTML = '';
+      document.getElementById('train_log_in_dashboard').textContent = logText || '';
+      addLinks('train_links_in_dashboard', artifacts);
+      document.getElementById('f1_display').textContent = metrics.f1_camp != null ? metrics.f1_camp.toFixed(3) : '—';
+      const ml = document.getElementById('metrics_list');
+      ml.innerHTML = '';
+      function rating(val, goodAtLeast, okAtLeast) {
+        if (val == null || isNaN(val)) return 'na';
+        if (val >= goodAtLeast) return 'good';
+        if (val >= okAtLeast) return 'ok';
+        return 'low';
+      }
+      function addMetric(name, desc, val, goodMin, okMin, targetText) {
+        const row = document.createElement('div');
+        row.className = 'metric-row';
+        const v = val != null && typeof val === 'number' ? val.toFixed(3) : (val != null ? String(val) : '—');
+        const r = rating(val, goodMin, okMin);
+        const target = targetText || ('Good: >= ' + goodMin.toFixed(2));
+        row.innerHTML = '<div class="metric-name">' + name + '</div>' +
+          (desc ? '<div class="metric-desc">' + desc + '</div>' : '') +
+          '<div class="metric-value-line">' +
+          '<span class="metric-value">' + v + '</span>' +
+          '<span class="metric-target">' + (target || '') + '</span>' +
+          '<span class="metric-badge ' + r + '">' + (r === 'good' ? 'Good' : r === 'ok' ? 'OK' : r === 'low' ? 'Low' : '—') + '</span>' +
+          '</div>';
+        ml.appendChild(row);
+      }
+      if (metrics.test_set_source) {
+        const srcRow = document.createElement('div');
+        srcRow.className = 'metric-row';
+        const srcLabel = metrics.external_test ? '🗂 External test set' : '🔀 Internal split';
+        srcRow.innerHTML = '<div class="metric-name">Test set</div><div class="metric-value-line"><span class="metric-value" style="font-size:0.85rem;color:#555;">' + srcLabel + ': ' + metrics.test_set_source + '</span></div>';
+        ml.appendChild(srcRow);
+      }
+      addMetric('Accuracy', 'Fraction of all predictions that are correct.', metrics.accuracy, 0.80, 0.65, 'Good: >= 0.80');
+      addMetric('Balanced accuracy', 'Accuracy averaged across both classes (good when camp/non-camp are imbalanced).', metrics.balanced_accuracy, 0.80, 0.65, 'Good: >= 0.80');
+      addMetric('Test AUC', 'Ability to rank camp higher than non-camp (1 = perfect, 0.5 = random).', metrics.test_auc, 0.80, 0.65, 'Good: >= 0.80');
+      addMetric('CV AUC (train)', 'Same as AUC but from cross-validation on training data.', metrics.cv_auc_mean != null ? metrics.cv_auc_mean : null, 0.80, 0.65, 'Good: >= 0.80');
+      addMetric('F1 (camp)', 'Balance of precision and recall for finding camps; main single number for how good at camps.', metrics.f1_camp, 0.70, 0.50, 'Good: >= 0.70');
+      addMetric('Precision (camp)', 'Of the places we predicted as camp, how many were really camp. Low = many false alarms.', metrics.precision_camp, 0.70, 0.50, 'Good: >= 0.70');
+      addMetric('Recall (camp)', 'Of all real camps, how many we found. Low = we miss camps.', metrics.recall_camp, 0.70, 0.50, 'Good: >= 0.70');
+      addMetric('Specificity', 'Of all non-camps, how many we correctly called non-camp. Low = we over-predict camp.', metrics.specificity, 0.80, 0.65, 'Good: >= 0.80');
+      addMetric('F1 (non-camp)', 'Balance of precision and recall for non-camp predictions.', metrics.f1_non_camp, 0.70, 0.50, 'Good: >= 0.70');
+      if (metrics.threshold != null) {
+        const mode = metrics.threshold_mode || 'auto';
+        const desc = mode === 'constant'
+          ? 'Decision threshold used for all reported metrics (constant, from args).'
+          : 'Decision threshold used for all reported metrics (optimized on train for max F1).';
+        addMetric('Threshold (used)', desc, metrics.threshold, 0, 0, '');
+      }
+      if (metrics.opt_threshold != null && metrics.opt_threshold !== metrics.threshold) {
+        addMetric('Train-optimized threshold (max F1)', 'Threshold that maximizes F1 on the training set (for reference).', metrics.opt_threshold, 0, 0, '');
+      }
+      if (metrics.support_camp != null || metrics.support_non_camp != null) {
+        addMetric('Test set size', 'Number of test samples in each class (for context).', null, 0, 0, '');
+        const lastRow = ml.lastChild;
+        lastRow.querySelector('.metric-value').textContent = (metrics.support_camp != null ? metrics.support_camp : '—') + ' camp, ' + (metrics.support_non_camp != null ? metrics.support_non_camp : '—') + ' non-camp';
+        lastRow.querySelector('.metric-badge').textContent = '—';
+        lastRow.querySelector('.metric-badge').className = 'metric-badge na';
+        lastRow.querySelector('.metric-target').textContent = '';
+      }
+      const cm = metrics.confusion_matrix;
+      const body = document.getElementById('confusion_body');
+      body.innerHTML = '';
+      if (cm && cm.length >= 2) {
+        const rows = [ { label: 'Actual: Non-camp', cells: [cm[0][0], cm[0][1]], classes: ['cell-tn', 'cell-fp'] }, { label: 'Actual: Camp', cells: [cm[1][0], cm[1][1]], classes: ['cell-fn', 'cell-tp'] } ];
+        rows.forEach(r => {
+          const tr = document.createElement('tr');
+          tr.innerHTML = '<th>' + r.label + '</th>';
+          r.cells.forEach((c, i) => { const td = document.createElement('td'); td.className = r.classes[i]; td.textContent = c; tr.appendChild(td); });
+          body.appendChild(tr);
+        });
+      }
+      const pr = metrics.pr_curve;
+      const svg = document.getElementById('pr_curve_svg');
+      svg.innerHTML = '';
+      if (pr && pr.precision && pr.recall && pr.precision.length) {
+        const w = 260, h = 180, pad = { t: 18, r: 18, b: 22, l: 28 };
+        const xMin = 0, xMax = 1, yMin = 0, yMax = 1;
+        const x = v => pad.l + (v - xMin) / (xMax - xMin) * (w - pad.l - pad.r);
+        const y = v => h - pad.b - (v - yMin) / (yMax - yMin) * (h - pad.t - pad.b);
+        const ax = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+        ax.setAttribute('x1', x(0)); ax.setAttribute('y1', y(0)); ax.setAttribute('x2', x(1)); ax.setAttribute('y2', y(0));
+        ax.setAttribute('stroke', '#333'); ax.setAttribute('stroke-width', '1'); svg.appendChild(ax);
+        const ay = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+        ay.setAttribute('x1', x(0)); ay.setAttribute('y1', y(0)); ay.setAttribute('x2', x(0)); ay.setAttribute('y2', y(1));
+        ay.setAttribute('stroke', '#333'); ay.setAttribute('stroke-width', '1'); svg.appendChild(ay);
+        const pts = pr.recall.map((rec, i) => x(rec) + ',' + y(pr.precision[i])).join(' ');
+        const pl = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+        pl.setAttribute('points', pts);
+        pl.setAttribute('fill', 'none');
+        pl.setAttribute('stroke', '#186');
+        pl.setAttribute('stroke-width', '2');
+        svg.appendChild(pl);
+        const xt = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        xt.setAttribute('x', x(0.5)); xt.setAttribute('y', h - 4); xt.setAttribute('text-anchor', 'middle'); xt.setAttribute('font-size', '10'); xt.textContent = 'Recall'; svg.appendChild(xt);
+        const yt = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        yt.setAttribute('x', 8); yt.setAttribute('y', y(0.5)); yt.setAttribute('text-anchor', 'middle'); yt.setAttribute('transform', 'rotate(-90, 8, ' + y(0.5) + ')'); yt.setAttribute('font-size', '10'); yt.textContent = 'Precision'; svg.appendChild(yt);
+      }
+    }
+
+    let minimap = null;
+    let minimapLayer = null;
+    function updateMinimap(geojsonPath) {
+      const url = dlPath(geojsonPath);
+      fetch(url).then(r => r.json()).then(geojson => {
+        const wrap = document.getElementById('minimap_wrap');
+        const mapEl = document.getElementById('minimap');
+        const placeholder = document.getElementById('minimap_placeholder');
+        placeholder.style.display = 'none';
+        mapEl.style.display = 'block';
+        if (!minimap) {
+          minimap = L.map('minimap').setView([0, 0], 2);
+          const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '&copy; OpenStreetMap' });
+          const satellite = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { attribution: 'Esri' });
+          osm.addTo(minimap);
+          L.control.layers({ 'Street': osm, 'Satellite': satellite }).addTo(minimap);
+        }
+        if (minimapLayer) minimap.removeLayer(minimapLayer);
+        function pCampColor(p) {
+          if (p == null || isNaN(p)) return '#888';
+          const t = Math.max(0, Math.min(1, p));
+          const r = Math.round(200 + 55 * t);
+          const g = Math.round(100 - 80 * t);
+          const b = Math.round(220 - 220 * t);
+          return '#' + [r,g,b].map(x => x.toString(16).padStart(2,'0')).join('');
+        }
+        minimapLayer = L.geoJSON(geojson, {
+          pointToLayer: function(f, latlng) {
+            const p = f.properties && f.properties.p_camp;
+            return L.circleMarker(latlng, {
+              radius: 5,
+              fillColor: pCampColor(p),
+              color: '#333',
+              weight: 0.5,
+              fillOpacity: 0.85
+            });
+          },
+          onEachFeature: function(f, layer) {
+            layer.on('click', function() { showShapPanel(f.properties); });
+          }
+        }).addTo(minimap);
+        const b = minimapLayer.getBounds();
+        if (b.isValid()) minimap.fitBounds(b, { padding: [20, 20], maxZoom: 14 });
+        document.getElementById('spectrum_wrap').style.display = 'block';
+      }).catch(() => {});
+    }
+
+    async function showShapPanel(props) {
+      const panel = document.getElementById('shap_panel');
+      const loading = document.getElementById('shap_loading');
+      const content = document.getElementById('shap_content');
+      const errEl = document.getElementById('shap_error');
+      const barsEl = document.getElementById('shap_bars');
+      const titleEl = document.getElementById('shap_title');
+      const probEl = document.getElementById('shap_prob');
+
+      panel.style.display = 'block';
+      loading.style.display = 'block';
+      content.style.display = 'none';
+      errEl.style.display = 'none';
+
+      const pCamp = props.p_camp != null ? props.p_camp.toFixed(3) : '?';
+      const label = props.predicted_label === 1 ? '🔴 Predicted: CAMP' : '🔵 Predicted: non-camp';
+      titleEl.textContent = label + '  (p = ' + pCamp + ')';
+
+      // Build features dict from GeoJSON properties (exclude non-feature cols)
+      const skip = new Set(['grid_id','lon','lat','p_camp','predicted_label']);
+      const features = {};
+      for (const [k, v] of Object.entries(props)) {
+        if (!skip.has(k) && v != null && v !== '') features[k] = v;
+      }
+
+      try {
+        const r = await fetch('/explain', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ features })
+        });
+        const data = await r.json();
+        loading.style.display = 'none';
+        if (!data.ok) {
+          errEl.textContent = data.error || 'Explain failed';
+          errEl.style.display = 'block';
+          return;
+        }
+
+        probEl.innerHTML = 'Model p(camp) = <strong>' + data.p_camp.toFixed(3) + '</strong>';
+        barsEl.innerHTML = '';
+
+        const top = data.contributions.slice(0, 15);
+        const maxAbs = Math.max(...top.map(c => Math.abs(c.shap)), 0.001);
+
+        top.forEach(function(c) {
+          const isPos = c.shap >= 0;
+          const pct = Math.round(Math.abs(c.shap) / maxAbs * 100);
+          const row = document.createElement('div');
+          row.style.cssText = 'display:flex;align-items:center;margin-bottom:4px;gap:6px;';
+
+          const name = document.createElement('span');
+          name.textContent = c.feature;
+          name.style.cssText = 'width:190px;font-size:11px;text-align:right;flex-shrink:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+
+          const track = document.createElement('div');
+          track.style.cssText = 'flex:1;background:#eee;border-radius:3px;height:14px;position:relative;';
+
+          const bar = document.createElement('div');
+          bar.style.cssText = 'height:100%;width:' + pct + '%;background:' + (isPos ? '#c44' : '#26a') + ';border-radius:3px;transition:width 0.3s;';
+          track.appendChild(bar);
+
+          const val = document.createElement('span');
+          val.textContent = (isPos ? '+' : '') + c.shap.toFixed(3);
+          val.style.cssText = 'width:52px;font-size:11px;color:' + (isPos ? '#c44' : '#26a') + ';flex-shrink:0;';
+
+          row.appendChild(name);
+          row.appendChild(track);
+          row.appendChild(val);
+          barsEl.appendChild(row);
+        });
+
+        content.style.display = 'block';
+      } catch (e) {
+        loading.style.display = 'none';
+        errEl.textContent = 'Request failed: ' + e.message;
+        errEl.style.display = 'block';
+      }
+    }
+
+    function parseCoordLines(text, label) {
+      var out = [];
+      var re = /\[\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\]/;
+      (text || '').split(/\r?\n/).forEach(function(line) {
+        var m = line.match(re);
+        if (m) out.push([parseFloat(m[1]), parseFloat(m[2]), label]);
+      });
+      return out;
+    }
+    function onConvertPaste() {
+      var posText = document.getElementById('paste_positive').value;
+      var negText = document.getElementById('paste_negative').value;
+      var rows = parseCoordLines(posText, 1).concat(parseCoordLines(negText, 0));
+      var lines = rows.map(function(r) {
+        return '  [' + r[0] + ', ' + r[1] + ', ' + r[2] + '],';
+      });
+      document.getElementById('paste_output').value = lines.length ? lines.join('\n') : '(no coordinates parsed)';
+    }
+    function initButtons() {
+      var btnTrain = document.getElementById('btn_train');
+      var btnScore = document.getElementById('btn_score');
+      var btnConvert = document.getElementById('btn_convert_paste');
+      if (btnConvert) btnConvert.addEventListener('click', onConvertPaste);
+      if (!btnTrain || !btnScore) return;
+      btnTrain.addEventListener('click', onTrainClick);
+      btnScore.addEventListener('click', onScoreClick);
+    }
+    async function onTrainClick() {
+      const input = document.getElementById('training_csv');
+      if (!input.files.length) { showTrainLog('Please select a training CSV file.', true); return; }
+      const btn = document.getElementById('btn_train');
+      const fd = new FormData();
+      fd.append('training_csv', input.files[0]);
+      const trainThModeEl = document.querySelector('input[name="train_threshold_mode"]:checked');
+      const trainThMode = trainThModeEl ? trainThModeEl.value : 'auto';
+      fd.append('threshold_mode', trainThMode);
+      if (trainThMode === 'constant') {
+        fd.append('threshold_value', document.getElementById('train_threshold_value').value);
+      }
+      const testCsvInput = document.getElementById('test_csv');
+      if (testCsvInput && testCsvInput.files.length) fd.append('test_csv', testCsvInput.files[0]);
+      showTrainLog('Training…');
+      btn.disabled = true;
+      btn.textContent = 'Training…';
+      try {
+        const r = await fetch('/train', { method: 'POST', body: fd });
+        const text = await r.text();
+        if (!r.ok) {
+          document.getElementById('dashboard_section').style.display = 'none';
+          document.getElementById('train_log').style.display = 'block';
+          showTrainLog('Server error ' + r.status + ':\n' + text.slice(0, 2000), true);
+          return;
+        }
+        let data;
+        try { data = JSON.parse(text); } catch (e) {
+          document.getElementById('dashboard_section').style.display = 'none';
+          document.getElementById('train_log').style.display = 'block';
+          showTrainLog('Invalid response from server:\n' + text.slice(0, 1500), true);
+          return;
+        }
+        if (data.ok && data.metrics) {
+          renderResultsDashboard(data.metrics, data.log, data.artifacts);
+        } else {
+          document.getElementById('dashboard_section').style.display = 'none';
+          document.getElementById('train_log').style.display = 'block';
+          showTrainLog(data.log, !data.ok);
+          if (data.ok && data.artifacts) addLinks('train_links', data.artifacts);
+        }
+      } catch (e) {
+        document.getElementById('dashboard_section').style.display = 'none';
+        document.getElementById('train_log').style.display = 'block';
+        showTrainLog('Request failed: ' + e.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Run train';
+      }
+    }
+    async function onScoreClick() {
+      const input = document.getElementById('scan_csv');
+      if (!input.files.length) { showScoreLog('Please select a scan CSV file.', true); return; }
+      const btn = document.getElementById('btn_score');
+      const fd = new FormData();
+      fd.append('scan_csv', input.files[0]);
+      const model = document.getElementById('model_file');
+      if (model.files.length) fd.append('model_file', model.files[0]);
+      const cols = document.getElementById('columns_file');
+      if (cols.files.length) fd.append('columns_file', cols.files[0]);
+      fd.append('top_pct', document.getElementById('top_pct').value);
+      fd.append('new_folder', document.getElementById('new_folder').checked ? '1' : '0');
+      const thModeEl = document.querySelector('input[name="threshold_mode"]:checked');
+      const thMode = thModeEl ? thModeEl.value : 'model';
+      fd.append('threshold_mode', thMode);
+      if (thMode === 'custom') {
+        fd.append('threshold_value', document.getElementById('threshold_value').value);
+      }
+      showScoreLog('Scoring…');
+      btn.disabled = true;
+      btn.textContent = 'Scoring…';
+      try {
+        const r = await fetch('/score', { method: 'POST', body: fd });
+        const text = await r.text();
+        if (!r.ok) {
+          showScoreLog('Server error ' + r.status + ':\n' + text.slice(0, 2000), true);
+          return;
+        }
+        let data;
+        try { data = JSON.parse(text); } catch (e) {
+          showScoreLog('Invalid response from server:\n' + text.slice(0, 1500), true);
+          return;
+        }
+        showScoreLog(data.log, !data.ok);
+        if (data.ok && data.artifacts) {
+          addLinks('score_links', data.artifacts);
+          if (data.artifacts.scored_grid_geojson) updateMinimap(data.artifacts.scored_grid_geojson);
+        }
+      } catch (e) {
+        showScoreLog('Request failed: ' + e.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Run score';
+      }
+    }
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', initButtons);
+    } else {
+      initButtons();
+    }
+  </script>
+</body>
+</html>
