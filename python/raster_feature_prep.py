@@ -102,7 +102,11 @@ def sample_geotiff_bands(
             x, y = xs[0], ys[0]
         else:
             x, y = float(lon), float(lat)
-        desc = [src.descriptions[i] for i in range(1, src.count + 1)]
+        desc_tuple = src.descriptions
+        desc = [
+            (desc_tuple[i] if desc_tuple and i < len(desc_tuple) else None)
+            for i in range(src.count)
+        ]
         names: list[str] = []
         for i in range(src.count):
             dn = desc[i]
@@ -175,7 +179,10 @@ def one_hot_lc_arrays(lc: np.ndarray, lc_spec: dict) -> dict[str, np.ndarray]:
     cols = lc_spec.get("columns", [])
     prefix = lc_spec.get("prefix", "lc_mode")
     valid = np.isfinite(lc)
-    lc_round = np.round(lc).astype(np.int64)
+    # Only round finite pixels; NaN -> int64 cast warns and is undefined for comparisons
+    lc_round = np.zeros_like(lc, dtype=np.int64)
+    if np.any(valid):
+        lc_round[valid] = np.round(lc[valid]).astype(np.int64)
     for col in cols:
         suffix = col.replace(prefix + "_", "")
         try:

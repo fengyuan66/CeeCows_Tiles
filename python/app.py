@@ -12,16 +12,22 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import Optional
 
 import joblib
 
-from flask import Flask, request, jsonify, send_from_directory
+from io import BytesIO
+
+from flask import Flask, request, jsonify, send_file, send_from_directory
 
 # Paths relative to this file
 SCRIPT_DIR = Path(__file__).resolve().parent
 UPLOADS_DIR = SCRIPT_DIR / "uploads"
 OUTPUTS_DIR = SCRIPT_DIR / "outputs"
 SCAN_RESULTS_DIR = OUTPUTS_DIR / "scan_results"
+
+# Default Google Cloud / Earth Engine project when env and UI leave it blank
+DEFAULT_EE_PROJECT = "research-survey-11aa2"
 
 # Background jobs for country scan: job_id -> { "status": "running"|"done"|"error", "log": [], "result": {}|None, "error": str|None }
 _country_scan_jobs = {}
@@ -34,7 +40,7 @@ OUTPUTS_DIR.mkdir(exist_ok=True)
 SCAN_RESULTS_DIR.mkdir(exist_ok=True)
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024  # 100 MB
+app.config["MAX_CONTENT_LENGTH"] = 512 * 1024 * 1024  # allow large GeoTIFF uploads for raster score-from-file
 
 
 def run_cmd(cmd: list[str], cwd: Path, timeout: int = 300) -> tuple[str, str, int]:
@@ -269,13 +275,12 @@ def raster_scan_run():
         return jsonify({"ok": False, "error": "Invalid JSON", "log": []}), 400
     if not geometry or not isinstance(geometry, dict):
         return jsonify({"ok": False, "error": "Missing geometry (GeoJSON object)", "log": []}), 400
-    resolved_project = project or os.environ.get("EARTHENGINE_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT")
-    if not resolved_project:
-        return jsonify({
-            "ok": False,
-            "error": "Set project (JSON body or EARTHENGINE_PROJECT).",
-            "log": [],
-        }), 400
+    resolved_project = (
+        project
+        or os.environ.get("EARTHENGINE_PROJECT")
+        or os.environ.get("GOOGLE_CLOUD_PROJECT")
+        or DEFAULT_EE_PROJECT
+    )
 
     job_id = str(uuid.uuid4())
     with _jobs_lock:
@@ -301,6 +306,77 @@ def raster_scan_status(job_id):
         "log": list(job["log"]),
         "result": job.get("result"),
         "error": job.get("error"),
+    })
+
+
+@app.route("/raster_scan/score_upload", methods=["POST"])
+def raster_scan_score_upload():
+    """
+    Upload a multi-band feature-stack GeoTIFF (e.g. downloaded manually from Drive)
+    and run score_raster.py only. Saves as outputs/raster_scan/manual_<timestamp>/feature_stack.tif
+    """
+    import time
+
+    if "feature_tif" not in request.files:
+        return jsonify({"ok": False, "error": "Missing file field: feature_tif"}), 400
+    f = request.files["feature_tif"]
+    if not f or not f.filename:
+        return jsonify({"ok": False, "error": "No file selected"}), 400
+    name = (f.filename or "").lower()
+    if not (name.endswith(".tif") or name.endswith(".tiff")):
+        return jsonify({"ok": False, "error": "Upload a GeoTIFF (.tif or .tiff)"}), 400
+
+    sub = f"manual_{time.strftime('%Y%m%d_%H%M%S')}"
+    job_dir = OUTPUTS_DIR / "raster_scan" / sub
+    job_dir.mkdir(parents=True, exist_ok=True)
+    tif_path = job_dir / "feature_stack.tif"
+    try:
+        f.save(str(tif_path))
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+    model_path = OUTPUTS_DIR / "random_forest_model.joblib"
+    columns_path = OUTPUTS_DIR / "feature_columns.json"
+    if not model_path.is_file():
+        return jsonify({"ok": False, "error": "Train the model first (outputs/random_forest_model.joblib missing)."}), 400
+    if not columns_path.is_file():
+        return jsonify({"ok": False, "error": "feature_columns.json missing. Train first."}), 400
+
+    python_exe = sys.executable
+    cmd = [
+        python_exe,
+        str(SCRIPT_DIR / "score_raster.py"),
+        "--in_tif",
+        str(tif_path),
+        "--out_dir",
+        str(job_dir),
+        "--model",
+        str(model_path),
+        "--columns",
+        str(columns_path),
+    ]
+    stdout, stderr, code = run_cmd(cmd, SCRIPT_DIR, timeout=3600)
+    log = (stdout + "\n" + stderr).strip()
+
+    def rel(p: Path) -> str:
+        try:
+            return str(p.relative_to(SCRIPT_DIR))
+        except ValueError:
+            return str(p)
+
+    if code != 0:
+        return jsonify({"ok": False, "error": "score_raster failed", "log": log, "returncode": code}), 200
+
+    return jsonify({
+        "ok": True,
+        "log": log,
+        "job_dir": rel(job_dir),
+        "artifacts": {
+            "feature_tif": rel(tif_path),
+            "p_camp": rel(job_dir / "p_camp.tif"),
+            "camp_mask": rel(job_dir / "camp_mask.tif"),
+            "candidates_geojson": rel(job_dir / "candidates.geojson"),
+        },
     })
 
 
@@ -363,13 +439,12 @@ def country_scan_run():
         return jsonify({"ok": False, "error": "tile_ids must be a list", "log": []}), 400
     if not tile_ids:
         return jsonify({"ok": False, "error": "No tiles selected", "log": []}), 400
-    resolved_project = project or os.environ.get("EARTHENGINE_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT")
-    if not resolved_project:
-        return jsonify({
-            "ok": False,
-            "error": "Google Cloud project ID is required. Enter it in the box above (find it in Earth Engine Code Editor or Google Cloud Console), or set EARTHENGINE_PROJECT.",
-            "log": [],
-        }), 400
+    resolved_project = (
+        project
+        or os.environ.get("EARTHENGINE_PROJECT")
+        or os.environ.get("GOOGLE_CLOUD_PROJECT")
+        or DEFAULT_EE_PROJECT
+    )
 
     job_id = str(uuid.uuid4())
     with _jobs_lock:
@@ -666,6 +741,93 @@ def raster_scan_explain_pixel():
         return jsonify({"ok": True, "p_camp": p_camp, "contributions": contributions, "lon": lon, "lat": lat})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
+
+
+def _safe_file_under_script(rel: str) -> Optional[Path]:
+    """Return resolved Path if rel points to a file under SCRIPT_DIR, else None."""
+    if not rel or ".." in rel.replace("\\", "/"):
+        return None
+    rel = rel.replace("\\", "/").lstrip("/")
+    p = (SCRIPT_DIR / rel).resolve()
+    try:
+        p.relative_to(SCRIPT_DIR)
+    except ValueError:
+        return None
+    return p if p.is_file() else None
+
+
+@app.route("/raster_preview/p_camp_bounds")
+def raster_preview_pcamp_bounds():
+    """WGS84 bounds [[south, west], [north, east]] for Leaflet imageOverlay."""
+    path = request.args.get("path", "").strip()
+    p = _safe_file_under_script(path)
+    if p is None or p.suffix.lower() != ".tif":
+        return jsonify({"ok": False, "error": "Invalid or missing path"}), 400
+    try:
+        import rasterio
+        from rasterio.warp import transform_bounds
+    except ImportError as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+    try:
+        with rasterio.open(p) as src:
+            b = src.bounds
+            crs = src.crs
+            if crs is None:
+                west, south, east, north = b.left, b.bottom, b.right, b.top
+            else:
+                west, south, east, north = transform_bounds(crs, "EPSG:4326", b.left, b.bottom, b.right, b.top)
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+    return jsonify(
+        {
+            "ok": True,
+            "bounds": [[south, west], [north, east]],
+        }
+    )
+
+
+@app.route("/raster_preview/p_camp.png")
+def raster_preview_pcamp_png():
+    """RGBA PNG preview of band 1 (same colormap as the old GeoRasterLayer). Downsampled for speed."""
+    path = request.args.get("path", "").strip()
+    p = _safe_file_under_script(path)
+    if p is None or p.suffix.lower() != ".tif":
+        return "Invalid or missing path", 400
+    try:
+        import numpy as np
+        import rasterio
+        from rasterio.enums import Resampling
+        from PIL import Image
+    except ImportError as e:
+        return str(e), 500
+
+    max_dim = 2048
+    try:
+        with rasterio.open(p) as src:
+            h, w = src.height, src.width
+            scale = min(1.0, max_dim / max(h, w))
+            out_h = max(1, int(round(h * scale)))
+            out_w = max(1, int(round(w * scale)))
+            data = src.read(1, out_shape=(out_h, out_w), resampling=Resampling.bilinear).astype(np.float32)
+            nodata = src.nodata
+        if nodata is not None:
+            data = np.where(data == nodata, np.nan, data)
+        valid = np.isfinite(data)
+        t = np.clip(data, 0.0, 1.0)
+        r = (40 + 215 * t).astype(np.uint8)
+        g = (80 + 80 * (1.0 - t)).astype(np.uint8)
+        b = (200 * (1.0 - t)).astype(np.uint8)
+        alpha = (valid.astype(np.uint8) * 255)
+        rgba = np.stack([r, g, b, alpha], axis=-1)
+        buf = BytesIO()
+        Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG")
+        buf.seek(0)
+    except Exception as e:
+        return str(e), 500
+
+    return send_file(buf, mimetype="image/png")
 
 
 @app.route("/download")

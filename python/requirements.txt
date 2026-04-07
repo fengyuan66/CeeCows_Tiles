@@ -12,3 +12,4 @@ shapely>=2.0
 pyproj>=3.0
 shap>=0.45
 rasterio>=1.3
+Pillow>=10.0

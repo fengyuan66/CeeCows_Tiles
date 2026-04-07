@@ -81,7 +81,12 @@ def score_raster(
         transform = src.transform
         crs = src.crs
 
-        desc = [src.descriptions[i] for i in range(1, count + 1)]
+        # rasterio band descriptions are 0-indexed (band k -> index k-1)
+        desc_tuple = src.descriptions
+        desc = [
+            (desc_tuple[i] if desc_tuple and i < len(desc_tuple) else None)
+            for i in range(count)
+        ]
         names: list[str] = []
         for i in range(count):
             dn = desc[i]

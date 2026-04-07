@@ -8,8 +8,6 @@
   <link rel="stylesheet" href="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.css" crossorigin />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin></script>
   <script src="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.js" crossorigin></script>
-  <script src="https://unpkg.com/georaster@1.3.0/dist/georaster.min.js" crossorigin></script>
-  <script src="https://unpkg.com/georaster-layer-for-leaflet@3.10.0/dist/georaster-layer-for-leaflet.min.js" crossorigin></script>
   <style>
     * { box-sizing: border-box; }
     body { font-family: system-ui, sans-serif; margin: 16px; max-width: 960px; }
@@ -21,15 +19,34 @@
     .hint { font-size: 0.9rem; color: #666; }
     .links a { margin-right: 12px; }
     button { margin: 8px 8px 8px 0; padding: 8px 14px; cursor: pointer; }
+    h2 { font-size: 1.1rem; margin: 0 0 10px 0; }
+    .panel { border: 1px solid #ccc; border-radius: 8px; padding: 16px; margin-bottom: 20px; }
+    .panel.manual { border-color: #2a7; background: #f8fff8; }
+    .panel.gee { border-color: #ccc; background: #fafafa; }
   </style>
 </head>
 <body>
   <h1>Raster scan — focal feature GeoTIFF + per-pixel score</h1>
-  <p class="hint">Draw an AOI polygon. Earth Engine exports one multi-band GeoTIFF (full feature stack matching <code>03_scan_aoi.js</code> / <code>02_train_model.FEATURE_COLS</code>), then the server scores every pixel. <a href="/">Home</a> · <a href="/country_scan">Country scan</a></p>
+  <p class="hint"><a href="/">Home</a> · <a href="/country_scan">Country scan</a></p>
+
+  <section class="panel manual" aria-labelledby="manual_heading">
+    <h2 id="manual_heading">1. Score a GeoTIFF from Drive (manual download)</h2>
+    <p class="hint">Use this when Earth Engine export finished but <strong>auto-download failed</strong>, or you exported from the Code Editor. Download the multi-band <code>.tif</code> from Drive, then upload it here — only local scoring runs (no GEE).</p>
+    <label for="manual_tif">Feature-stack GeoTIFF</label>
+    <input type="file" id="manual_tif" accept=".tif,.tiff,image/tiff" />
+    <div style="margin-top:10px;">
+      <button type="button" id="btn_score_upload">Score this file</button>
+    </div>
+    <div id="manual_log" class="log" style="display:none; margin-top:10px;"></div>
+  </section>
+
+  <section class="panel gee" aria-labelledby="gee_heading">
+    <h2 id="gee_heading">2. Or: export from Earth Engine in the browser</h2>
+    <p class="hint">Draw an AOI. The app runs GEE export + scoring. Full stack matches <code>03_scan_aoi.js</code>. Default project ID below matches Country scan.</p>
 
   <label>Earth Engine project ID</label>
-  <input type="text" id="project_id" placeholder="your-gcp-project-id" />
-  <p class="hint">Same as Country scan. Or set <code>EARTHENGINE_PROJECT</code> before starting the app.</p>
+  <input type="text" id="project_id" placeholder="your-gcp-project-id" value="research-survey-11aa2" style="max-width:420px;" title="Saved in browser like Country scan" />
+  <p class="hint">Override with <code>EARTHENGINE_PROJECT</code> if needed. Stored in localStorage as <code>ceecows_gee_project</code>.</p>
 
   <label>Export resolution (meters)</label>
   <input type="number" id="scale_m" value="30" min="10" max="100" step="5" />
@@ -39,7 +56,10 @@
   <div id="map"></div>
   <button type="button" id="btn_run" disabled>Run raster export + score</button>
   <div id="log" class="log" style="display:none;"></div>
-  <div id="links" class="links"></div>
+  </section>
+
+  <p class="hint" style="margin-top:8px;"><strong>Downloads</strong> (either flow above):</p>
+  <div id="result_links" class="links"></div>
 
   <div id="shap_panel" style="display:none; margin-top:16px; border:1px solid #ddd; border-radius:6px; padding:14px; background:#fafafa; max-width:560px;">
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
@@ -56,6 +76,17 @@
   </div>
 
   <script>
+    (function initProjectField() {
+      var PROJECT_KEY = 'ceecows_gee_project';
+      var el = document.getElementById('project_id');
+      if (typeof localStorage !== 'undefined') {
+        var s = localStorage.getItem(PROJECT_KEY);
+        if (s) el.value = s;
+      }
+      el.addEventListener('change', function () { localStorage.setItem(PROJECT_KEY, el.value.trim()); });
+      el.addEventListener('blur', function () { localStorage.setItem(PROJECT_KEY, el.value.trim()); });
+    })();
+
     const southSudan = [8.0, 30.0];
     const map = L.map('map').setView(southSudan, 7);
     L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
@@ -82,9 +113,20 @@
     var rasterJobDir = null;
     let rasterLayer = null;
 
+    function setRasterOutputs(res) {
+      if (!res || !res.ok || !res.artifacts) return;
+      rasterJobDir = res.job_dir || null;
+      var a = res.artifacts;
+      document.getElementById('result_links').innerHTML =
+        '<a href="/download?path=' + encodeURIComponent(a.p_camp) + '">p_camp.tif</a> ' +
+        '<a href="/download?path=' + encodeURIComponent(a.candidates_geojson) + '">candidates.geojson</a> ' +
+        '<a href="/download?path=' + encodeURIComponent(a.feature_tif) + '">feature_stack.tif</a>';
+      if (rasterJobDir) showPcampLayer(rasterJobDir);
+    }
+
     function showShapRaster(latlng) {
       if (!rasterJobDir) {
-        alert('Run a raster job first and wait until it completes.');
+        alert('Complete a score first: upload a GeoTIFF in section 1, or finish a GEE export in section 2.');
         return;
       }
       var panel = document.getElementById('shap_panel');
@@ -151,39 +193,23 @@
     });
 
     function showPcampLayer(jobDir) {
-      const url = '/download?path=' + encodeURIComponent(jobDir + '/p_camp.tif');
-      fetch(url)
-        .then(function (r) { return r.arrayBuffer(); })
-        .then(function (buffer) {
-          var pg = typeof parseGeoraster !== 'undefined' ? parseGeoraster : (window.georaster && window.georaster.default);
-          if (!pg) throw new Error('georaster not loaded');
-          return pg(buffer);
-        })
-        .then(function (georaster) {
+      var rel = jobDir + '/p_camp.tif';
+      var q = encodeURIComponent(rel);
+      fetch('/raster_preview/p_camp_bounds?path=' + q)
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (!data.ok) throw new Error(data.error || 'Could not read bounds');
+          var bounds = data.bounds;
+          var imgUrl = '/raster_preview/p_camp.png?path=' + q;
           if (rasterLayer) map.removeLayer(rasterLayer);
-          var GRL = typeof GeoRasterLayer !== 'undefined' ? GeoRasterLayer : window.GeoRasterLayer;
-          rasterLayer = new GRL({
-            georaster: georaster,
-            opacity: 0.75,
-            resolution: 256,
-            pixelValuesToColorFn: function (values) {
-              var v = values[0];
-              if (v == null || isNaN(v)) return null;
-              var t = Math.max(0, Math.min(1, v));
-              var r = Math.round(40 + 215 * t);
-              var g = Math.round(80 + 80 * (1 - t));
-              var b = Math.round(200 * (1 - t));
-              return 'rgb(' + r + ',' + g + ',' + b + ')';
-            }
-          });
+          rasterLayer = L.imageOverlay(imgUrl, bounds, { opacity: 0.75 });
           rasterLayer.addTo(map);
-          try {
-            map.fitBounds(rasterLayer.getBounds());
-          } catch (e) {}
+          map.fitBounds(bounds);
         })
         .catch(function (e) {
           console.error(e);
-          alert('Could not load p_camp.tif for preview: ' + e);
+          var msg = e && e.message ? e.message : String(e);
+          alert('Could not load p_camp.tif for preview. Downloads still work below.\n\n' + msg);
         });
     }
 
@@ -205,18 +231,42 @@
               var res = data.result || {};
               rasterJobDir = null;
               if (res.ok && res.artifacts && res.artifacts.p_camp) {
-                rasterJobDir = res.job_dir || null;
-                var links = document.getElementById('links');
-                links.innerHTML = '<a href="/download?path=' + encodeURIComponent(res.artifacts.p_camp) + '">p_camp.tif</a> ' +
-                  '<a href="/download?path=' + encodeURIComponent(res.artifacts.candidates_geojson) + '">candidates.geojson</a> ' +
-                  '<a href="/download?path=' + encodeURIComponent(res.artifacts.feature_tif) + '">feature_stack.tif</a>';
-                var jd = res.job_dir || '';
-                if (jd) showPcampLayer(jd);
+                setRasterOutputs(res);
               }
             }
           });
       }, 2000);
     }
+
+    document.getElementById('btn_score_upload').onclick = function () {
+      var inp = document.getElementById('manual_tif');
+      if (!inp.files || !inp.files.length) {
+        alert('Choose a feature-stack .tif file from Drive (or your disk).');
+        return;
+      }
+      var btn = document.getElementById('btn_score_upload');
+      var logEl = document.getElementById('manual_log');
+      var fd = new FormData();
+      fd.append('feature_tif', inp.files[0]);
+      btn.disabled = true;
+      logEl.style.display = 'block';
+      logEl.textContent = 'Scoring… large rasters can take several minutes.';
+      fetch('/raster_scan/score_upload', { method: 'POST', body: fd })
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          btn.disabled = false;
+          logEl.textContent = data.log || '(no log)';
+          if (!data.ok) {
+            logEl.textContent += '\n' + (data.error || 'Failed');
+            return;
+          }
+          setRasterOutputs(data);
+        })
+        .catch(function (e) {
+          btn.disabled = false;
+          logEl.textContent = 'Request failed: ' + e.message;
+        });
+    };
 
     document.getElementById('btn_run').onclick = function () {
       var layers = drawn.getLayers();
