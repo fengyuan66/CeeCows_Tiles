@@ -20,7 +20,7 @@ S2_CLOUD_THRESH = 30
 LOW_NDVI_THRESH = 0.2
 WETNESS_THRESH = 0
 SCALE_S1 = 10
-RADIUS_40 = 40
+RADIUS_20 = 20
 RADIUS_75 = 75
 RADIUS_150 = 150
 RADIUS_300 = 300
@@ -54,7 +54,7 @@ def static_raster_export_config() -> dict:
         "export_task": f"{len(RASTER_BAND_NAMES)}-band stack at user scale_m (Sentinel-2 / SAR / DEM / LC / water_persist)",
         "gee_kernel_limit_px": GEE_KERNEL_LIMIT_PX,
         "focal_radii_m": {
-            "RADIUS_40": RADIUS_40,
+            "RADIUS_20": RADIUS_20,
             "RADIUS_75": RADIUS_75,
             "RADIUS_100": RADIUS_100,
             "RADIUS_150": RADIUS_150,
@@ -154,23 +154,23 @@ RASTER_BAND_NAMES = [
     "ndvi_med_75",
     "bsi_med_75",
     "nbr2_med_75",
-    "nbr2_med_40",
-    "bsi_med_40",
+    "nbr2_med_20",
+    "bsi_med_20",
     "ndvi_med_300",
     "ndvi_300_minus_150",
     "ndvi_150_minus_75",
     "bsi_75_minus_150",
-    "bsi_75_minus_40",
-    "bsi_150_minus_40",
-    "nbr2_75_minus_40",
+    "bsi_75_minus_20",
+    "bsi_150_minus_20",
+    "nbr2_75_minus_20",
     "nbr2_150_minus_75",
-    "nbr2_150_minus_40",
+    "nbr2_150_minus_20",
     "s1_vv_med_150m",
     "s1_vh_med_150m",
     "s1_vv_vh_ratio_150m",
-    "s1_vv_med_40m",
-    "s1_vh_med_40m",
-    "s1_vv_vh_ratio_40m",
+    "s1_vv_med_20m",
+    "s1_vh_med_20m",
+    "s1_vv_vh_ratio_20m",
     "water_persist",
     "elev_mean",
     "slope_mean",
@@ -266,8 +266,8 @@ def build_feature_raster(aoi_geom: ee.Geometry) -> ee.Image:
     ndvi_med_75 = s2_raw.select("ndvi_med").focal_median(RADIUS_75, "circle", "meters").rename("ndvi_med_75")
     bsi_med_75 = s2_raw.select("bsi_med").focal_median(RADIUS_75, "circle", "meters").rename("bsi_med_75")
     nbr2_med_75 = s2_raw.select("nbr2_med").focal_median(RADIUS_75, "circle", "meters").rename("nbr2_med_75")
-    nbr2_med_40 = s2_raw.select("nbr2_med").focal_median(RADIUS_40, "circle", "meters").rename("nbr2_med_40")
-    bsi_med_40 = s2_raw.select("bsi_med").focal_median(RADIUS_40, "circle", "meters").rename("bsi_med_40")
+    nbr2_med_20 = s2_raw.select("nbr2_med").focal_median(RADIUS_20, "circle", "meters").rename("nbr2_med_20")
+    bsi_med_20 = s2_raw.select("bsi_med").focal_median(RADIUS_20, "circle", "meters").rename("bsi_med_20")
     ndvi_med_300 = s2_raw.select("ndvi_med").focal_median(RADIUS_300, "circle", "meters").rename("ndvi_med_300")
 
     ndvi_med = s2_150.select("ndvi_med")
@@ -277,11 +277,11 @@ def build_feature_raster(aoi_geom: ee.Geometry) -> ee.Image:
     ndvi_300_minus_150 = ndvi_med_300.subtract(ndvi_med).rename("ndvi_300_minus_150")
     ndvi_150_minus_75 = ndvi_med.subtract(ndvi_med_75).rename("ndvi_150_minus_75")
     bsi_75_minus_150 = bsi_med_75.subtract(bsi_med).rename("bsi_75_minus_150")
-    bsi_75_minus_40 = bsi_med_75.subtract(bsi_med_40).rename("bsi_75_minus_40")
-    bsi_150_minus_40 = bsi_med.subtract(bsi_med_40).rename("bsi_150_minus_40")
-    nbr2_75_minus_40 = nbr2_med_75.subtract(nbr2_med_40).rename("nbr2_75_minus_40")
+    bsi_75_minus_20 = bsi_med_75.subtract(bsi_med_20).rename("bsi_75_minus_20")
+    bsi_150_minus_20 = bsi_med.subtract(bsi_med_20).rename("bsi_150_minus_20")
+    nbr2_75_minus_20 = nbr2_med_75.subtract(nbr2_med_20).rename("nbr2_75_minus_20")
     nbr2_150_minus_75 = nbr2_med.subtract(nbr2_med_75).rename("nbr2_150_minus_75")
-    nbr2_150_minus_40 = nbr2_med.subtract(nbr2_med_40).rename("nbr2_150_minus_40")
+    nbr2_150_minus_20 = nbr2_med.subtract(nbr2_med_20).rename("nbr2_150_minus_20")
 
     s1_col = (
         ee.ImageCollection("COPERNICUS/S1_GRD")
@@ -298,9 +298,9 @@ def build_feature_raster(aoi_geom: ee.Geometry) -> ee.Image:
     s1_vv_150 = vv_u.focal_mean(RADIUS_150, "circle", "meters").rename("s1_vv_med_150m")
     s1_vh_150 = vh_u.focal_mean(RADIUS_150, "circle", "meters").rename("s1_vh_med_150m")
     s1_ratio_150 = s1_vv_150.subtract(s1_vh_150).rename("s1_vv_vh_ratio_150m")
-    s1_vv_40 = vv_u.focal_mean(RADIUS_40, "circle", "meters").rename("s1_vv_med_40m")
-    s1_vh_40 = vh_u.focal_mean(RADIUS_40, "circle", "meters").rename("s1_vh_med_40m")
-    s1_ratio_40 = s1_vv_40.subtract(s1_vh_40).rename("s1_vv_vh_ratio_40m")
+    s1_vv_20 = vv_u.focal_mean(RADIUS_20, "circle", "meters").rename("s1_vv_med_20m")
+    s1_vh_20 = vh_u.focal_mean(RADIUS_20, "circle", "meters").rename("s1_vh_med_20m")
+    s1_ratio_20 = s1_vv_20.subtract(s1_vh_20).rename("s1_vv_vh_ratio_20m")
 
     dem = ee.ImageCollection("COPERNICUS/DEM/GLO30").mosaic().select("DEM")
     slope = ee.Terrain.slope(dem)
@@ -345,23 +345,23 @@ def build_feature_raster(aoi_geom: ee.Geometry) -> ee.Image:
         ndvi_med_75,
         bsi_med_75,
         nbr2_med_75,
-        nbr2_med_40,
-        bsi_med_40,
+        nbr2_med_20,
+        bsi_med_20,
         ndvi_med_300,
         ndvi_300_minus_150,
         ndvi_150_minus_75,
         bsi_75_minus_150,
-        bsi_75_minus_40,
-        bsi_150_minus_40,
-        nbr2_75_minus_40,
+        bsi_75_minus_20,
+        bsi_150_minus_20,
+        nbr2_75_minus_20,
         nbr2_150_minus_75,
-        nbr2_150_minus_40,
+        nbr2_150_minus_20,
         s1_vv_150,
         s1_vh_150,
         s1_ratio_150,
-        s1_vv_40,
-        s1_vh_40,
-        s1_ratio_40,
+        s1_vv_20,
+        s1_vh_20,
+        s1_ratio_20,
         water_persist,
         elev_m,
         slope_m,

@@ -48,18 +48,18 @@ FEATURE_COLS = [
     "bsi_med", "nbr2_med",
     # 75 m core
     "ndvi_med_75", "bsi_med_75", "nbr2_med_75",
-    # 40 m tight core
-    "nbr2_med_40", "bsi_med_40",
+    # 20 m tight core
+    "nbr2_med_20", "bsi_med_20",
     # 300 m NDVI
     "ndvi_med_300",
     # Contrast features
     "ndvi_300_minus_150", "ndvi_150_minus_75",
-    "bsi_75_minus_150", "bsi_75_minus_40", "bsi_150_minus_40",
-    "nbr2_75_minus_40", "nbr2_150_minus_75", "nbr2_150_minus_40",
+    "bsi_75_minus_150", "bsi_75_minus_20", "bsi_150_minus_20",
+    "nbr2_75_minus_20", "nbr2_150_minus_75", "nbr2_150_minus_20",
     # SAR 150 m
     "s1_vv_med_150m", "s1_vh_med_150m", "s1_vv_vh_ratio_150m",
-    # SAR 40 m
-    "s1_vv_med_40m", "s1_vh_med_40m", "s1_vv_vh_ratio_40m",
+    # SAR 20 m
+    "s1_vv_med_20m", "s1_vh_med_20m", "s1_vv_vh_ratio_20m",
     # Water (JRC occurrence — no GSW distance rasters)
     "water_persist",
     # DEM

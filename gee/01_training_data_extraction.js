@@ -15,7 +15,7 @@ var LOW_NDVI_THRESH = 0.2;
 var WETNESS_THRESH  = 0;      // NDWI or MNDWI > this for wetness_freq
 var SCALE_S2 = 10;
 var SCALE_S1 = 10;
-var RADIUS_40  = 40;   // tight core (NBR2/BSI/SAR fine-scale)
+var RADIUS_20  = 20;   // tight core (NBR2/BSI/SAR fine-scale)
 var RADIUS_75  = 75;   // core (NDVI/BSI/NBR2)
 var RADIUS_150 = 150;  // primary optical + SAR
 var RADIUS_300 = 300;  // single NDVI for 300−150 contrast
@@ -202,7 +202,7 @@ var lcImg = ee.Image.cat([lcMode, lcGrassFrac, lcWetlandFrac, lcCroplandFrac, lc
 
 // ============== REDUCE AT POINTS (batch) ==============
 // 75 m core (NDVI/BSI only), 150 m primary (most optical), 300 m single NDVI for contrast. SAR 150 m only.
-var pts40  = LABELED_POINTS.map(function(f) { return ee.Feature(f.geometry().buffer(RADIUS_40),  f.toDictionary()); });
+var pts20  = LABELED_POINTS.map(function(f) { return ee.Feature(f.geometry().buffer(RADIUS_20),  f.toDictionary()); });
 var pts75  = LABELED_POINTS.map(function(f) { return ee.Feature(f.geometry().buffer(RADIUS_75),  f.toDictionary()); });
 var pts150 = LABELED_POINTS.map(function(f) { return ee.Feature(f.geometry().buffer(RADIUS_150), f.toDictionary()); });
 var pts300 = LABELED_POINTS.map(function(f) { return ee.Feature(f.geometry().buffer(RADIUS_300), f.toDictionary()); });
@@ -278,11 +278,11 @@ fc = mergePropMultiKey(fc, fcWet, 'wetness_freq', ['wetness_freq', 'mean'], 'deb
 var fcWp = waterPersistImg.reduceRegions({ collection: pts150, reducer: ee.Reducer.mean(), scale: 30, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
 fc = mergePropMultiKey(fc, fcWp, 'water_persist', ['mean', 'water_persist', 'occurrence'], 'debug_water_persist_why');
 
-// ----- 40 m tight core: NBR2, BSI -----
-var fc40nbr2 = s2Img.select('nbr2_med').reduceRegions({ collection: pts40, reducer: ee.Reducer.median().setOutputs(['nbr2_med_40']), scale: SCALE_S2, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
-var fc40bsi  = s2Img.select('bsi_med').reduceRegions({  collection: pts40, reducer: ee.Reducer.median().setOutputs(['bsi_med_40']),  scale: SCALE_S2, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
-fc = mergeProp(fc, fc40nbr2, 'nbr2_med_40', 'nbr2_med_40');
-fc = mergeProp(fc, fc40bsi,  'bsi_med_40',  'bsi_med_40');
+// ----- 20 m tight core: NBR2, BSI -----
+var fc20nbr2 = s2Img.select('nbr2_med').reduceRegions({ collection: pts20, reducer: ee.Reducer.median().setOutputs(['nbr2_med_20']), scale: SCALE_S2, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
+var fc20bsi  = s2Img.select('bsi_med').reduceRegions({  collection: pts20, reducer: ee.Reducer.median().setOutputs(['bsi_med_20']),  scale: SCALE_S2, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
+fc = mergeProp(fc, fc20nbr2, 'nbr2_med_20', 'nbr2_med_20');
+fc = mergeProp(fc, fc20bsi,  'bsi_med_20',  'bsi_med_20');
 
 // ----- 75 m core: NDVI, BSI, NBR2 -----
 var fc75ndvi = s2Img.select('ndvi_med').reduceRegions({ collection: pts75, reducer: ee.Reducer.median().setOutputs(['ndvi_med_75']), scale: SCALE_S2, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
@@ -310,22 +310,22 @@ fc = fc.map(function(f) {
   var n75  = f.get('ndvi_med_75');
   var b150 = f.get('bsi_med');
   var b75  = f.get('bsi_med_75');
-  var b40  = f.get('bsi_med_40');
+  var b20  = f.get('bsi_med_20');
   var nb150 = f.get('nbr2_med');
   var nb75  = f.get('nbr2_med_75');
-  var nb40  = f.get('nbr2_med_40');
+  var nb20  = f.get('nbr2_med_20');
   return f
     // NDVI contrasts
     .set('ndvi_300_minus_150', diff(n300, n150))
     .set('ndvi_150_minus_75',  diff(n150, n75))
     // BSI contrasts
     .set('bsi_75_minus_150',   diff(b75,  b150))
-    .set('bsi_75_minus_40',    diff(b75,  b40))
-    .set('bsi_150_minus_40',   diff(b150, b40))
+    .set('bsi_75_minus_20',    diff(b75,  b20))
+    .set('bsi_150_minus_20',   diff(b150, b20))
     // NBR2 contrasts
-    .set('nbr2_75_minus_40',   diff(nb75,  nb40))
+    .set('nbr2_75_minus_20',   diff(nb75,  nb20))
     .set('nbr2_150_minus_75',  diff(nb150, nb75))
-    .set('nbr2_150_minus_40',  diff(nb150, nb40));
+    .set('nbr2_150_minus_20',  diff(nb150, nb20));
 });
 
 // ----- SAR 150 m only: median VV, VH, ratio (no anomalies, no 500 m) -----
@@ -358,21 +358,21 @@ fc = fc.map(function(f) {
   return f.set('s1_vv_vh_ratio_150m', ratio);
 });
 
-// ----- SAR 40 m: VV, VH, ratio -----
-var fcS1vv40 = s1Med.select('VV').reduceRegions(
-  { collection: pts40, reducer: ee.Reducer.mean().setOutputs(['s1_vv_med_40m']), scale: SCALE_S1, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
-var fcS1vh40 = s1Med.select('VH').reduceRegions(
-  { collection: pts40, reducer: ee.Reducer.mean().setOutputs(['s1_vh_med_40m']), scale: SCALE_S1, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
-fc = mergeProp(fc, fcS1vv40, 's1_vv_med_40m', 's1_vv_med_40m');
-fc = mergeProp(fc, fcS1vh40, 's1_vh_med_40m', 's1_vh_med_40m');
+// ----- SAR 20 m: VV, VH, ratio -----
+var fcS1vv20 = s1Med.select('VV').reduceRegions(
+  { collection: pts20, reducer: ee.Reducer.mean().setOutputs(['s1_vv_med_20m']), scale: SCALE_S1, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
+var fcS1vh20 = s1Med.select('VH').reduceRegions(
+  { collection: pts20, reducer: ee.Reducer.mean().setOutputs(['s1_vh_med_20m']), scale: SCALE_S1, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
+fc = mergeProp(fc, fcS1vv20, 's1_vv_med_20m', 's1_vv_med_20m');
+fc = mergeProp(fc, fcS1vh20, 's1_vh_med_20m', 's1_vh_med_20m');
 fc = fc.map(function(f) {
-  var vv = f.get('s1_vv_med_40m');
-  var vh = f.get('s1_vh_med_40m');
+  var vv = f.get('s1_vv_med_20m');
+  var vh = f.get('s1_vh_med_20m');
   var ratio = ee.Algorithms.If(
     ee.Algorithms.IsEqual(vv, null), -9999,
     ee.Algorithms.If(ee.Algorithms.IsEqual(vh, null), -9999,
       ee.Number(vv).subtract(ee.Number(vh))));
-  return f.set('s1_vv_vh_ratio_40m', ratio);
+  return f.set('s1_vv_vh_ratio_20m', ratio);
 });
 
 // 100 m: DEM
@@ -432,18 +432,18 @@ var exportColumns = [
   'bsi_med','nbr2_med',
   // 75 m core
   'ndvi_med_75','bsi_med_75','nbr2_med_75',
-  // 40 m tight core
-  'nbr2_med_40','bsi_med_40',
+  // 20 m tight core
+  'nbr2_med_20','bsi_med_20',
   // 300 m NDVI
   'ndvi_med_300',
   // Contrast features
   'ndvi_300_minus_150','ndvi_150_minus_75',
-  'bsi_75_minus_150','bsi_75_minus_40','bsi_150_minus_40',
-  'nbr2_75_minus_40','nbr2_150_minus_75','nbr2_150_minus_40',
+  'bsi_75_minus_150','bsi_75_minus_20','bsi_150_minus_20',
+  'nbr2_75_minus_20','nbr2_150_minus_75','nbr2_150_minus_20',
   // SAR 150 m
   's1_vv_med_150m','s1_vh_med_150m','s1_vv_vh_ratio_150m',
-  // SAR 40 m
-  's1_vv_med_40m','s1_vh_med_40m','s1_vv_vh_ratio_40m',
+  // SAR 20 m
+  's1_vv_med_20m','s1_vh_med_20m','s1_vv_vh_ratio_20m',
   // Water & terrain
   'water_persist',
   'elev_mean','slope_mean','tpi_mean','roughness_mean',

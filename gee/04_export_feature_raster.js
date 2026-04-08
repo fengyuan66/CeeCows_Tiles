@@ -11,7 +11,7 @@ var S2_CLOUD_THRESH = 30;
 var LOW_NDVI_THRESH = 0.2;
 var WETNESS_THRESH = 0;
 var SCALE_S1 = 10;
-var RADIUS_40 = 40;
+var RADIUS_20 = 20;
 var RADIUS_75 = 75;
 var RADIUS_150 = 150;
 var RADIUS_300 = 300;
@@ -81,8 +81,8 @@ var water_persist = waterPersistImg.focal_mean(RADIUS_150, 'circle', 'meters').r
 var ndvi_med_75 = s2Raw.select('ndvi_med').focal_median(RADIUS_75, 'circle', 'meters').rename('ndvi_med_75');
 var bsi_med_75 = s2Raw.select('bsi_med').focal_median(RADIUS_75, 'circle', 'meters').rename('bsi_med_75');
 var nbr2_med_75 = s2Raw.select('nbr2_med').focal_median(RADIUS_75, 'circle', 'meters').rename('nbr2_med_75');
-var nbr2_med_40 = s2Raw.select('nbr2_med').focal_median(RADIUS_40, 'circle', 'meters').rename('nbr2_med_40');
-var bsi_med_40 = s2Raw.select('bsi_med').focal_median(RADIUS_40, 'circle', 'meters').rename('bsi_med_40');
+var nbr2_med_20 = s2Raw.select('nbr2_med').focal_median(RADIUS_20, 'circle', 'meters').rename('nbr2_med_20');
+var bsi_med_20 = s2Raw.select('bsi_med').focal_median(RADIUS_20, 'circle', 'meters').rename('bsi_med_20');
 var ndvi_med_300 = s2Raw.select('ndvi_med').focal_median(RADIUS_300, 'circle', 'meters').rename('ndvi_med_300');
 
 var ndvi_med = s2_150.select('ndvi_med');
@@ -92,11 +92,11 @@ var nbr2_med = s2_150.select('nbr2_med');
 var ndvi_300_minus_150 = ndvi_med_300.subtract(ndvi_med).rename('ndvi_300_minus_150');
 var ndvi_150_minus_75 = ndvi_med.subtract(ndvi_med_75).rename('ndvi_150_minus_75');
 var bsi_75_minus_150 = bsi_med_75.subtract(bsi_med).rename('bsi_75_minus_150');
-var bsi_75_minus_40 = bsi_med_75.subtract(bsi_med_40).rename('bsi_75_minus_40');
-var bsi_150_minus_40 = bsi_med.subtract(bsi_med_40).rename('bsi_150_minus_40');
-var nbr2_75_minus_40 = nbr2_med_75.subtract(nbr2_med_40).rename('nbr2_75_minus_40');
+var bsi_75_minus_20 = bsi_med_75.subtract(bsi_med_20).rename('bsi_75_minus_20');
+var bsi_150_minus_20 = bsi_med.subtract(bsi_med_20).rename('bsi_150_minus_20');
+var nbr2_75_minus_20 = nbr2_med_75.subtract(nbr2_med_20).rename('nbr2_75_minus_20');
 var nbr2_150_minus_75 = nbr2_med.subtract(nbr2_med_75).rename('nbr2_150_minus_75');
-var nbr2_150_minus_40 = nbr2_med.subtract(nbr2_med_40).rename('nbr2_150_minus_40');
+var nbr2_150_minus_20 = nbr2_med.subtract(nbr2_med_20).rename('nbr2_150_minus_20');
 
 var s1Col = ee.ImageCollection('COPERNICUS/S1_GRD')
   .filterDate(SCAN_START, SCAN_END)
@@ -111,9 +111,9 @@ var vhU = s1Med.select('VH').unmask(NO_DATA);
 var s1_vv_150 = vvU.focal_mean(RADIUS_150, 'circle', 'meters').rename('s1_vv_med_150m');
 var s1_vh_150 = vhU.focal_mean(RADIUS_150, 'circle', 'meters').rename('s1_vh_med_150m');
 var s1_ratio_150 = s1_vv_150.subtract(s1_vh_150).rename('s1_vv_vh_ratio_150m');
-var s1_vv_40 = vvU.focal_mean(RADIUS_40, 'circle', 'meters').rename('s1_vv_med_40m');
-var s1_vh_40 = vhU.focal_mean(RADIUS_40, 'circle', 'meters').rename('s1_vh_med_40m');
-var s1_ratio_40 = s1_vv_40.subtract(s1_vh_40).rename('s1_vv_vh_ratio_40m');
+var s1_vv_20 = vvU.focal_mean(RADIUS_20, 'circle', 'meters').rename('s1_vv_med_20m');
+var s1_vh_20 = vhU.focal_mean(RADIUS_20, 'circle', 'meters').rename('s1_vh_med_20m');
+var s1_ratio_20 = s1_vv_20.subtract(s1_vh_20).rename('s1_vv_vh_ratio_20m');
 
 var dem = ee.ImageCollection('COPERNICUS/DEM/GLO30').mosaic().select('DEM');
 var slope = ee.Terrain.slope(dem);
@@ -145,12 +145,12 @@ var featureImage = ee.Image.cat([
   s2_150.select('ndmi_med'), s2_150.select('ndwi_med'), s2_150.select('mndwi_med'),
   wetness_freq, s2_150.select('bsi_med'), s2_150.select('nbr2_med'),
   ndvi_med_75, bsi_med_75, nbr2_med_75,
-  nbr2_med_40, bsi_med_40, ndvi_med_300,
+  nbr2_med_20, bsi_med_20, ndvi_med_300,
   ndvi_300_minus_150, ndvi_150_minus_75,
-  bsi_75_minus_150, bsi_75_minus_40, bsi_150_minus_40,
-  nbr2_75_minus_40, nbr2_150_minus_75, nbr2_150_minus_40,
+  bsi_75_minus_150, bsi_75_minus_20, bsi_150_minus_20,
+  nbr2_75_minus_20, nbr2_150_minus_75, nbr2_150_minus_20,
   s1_vv_150, s1_vh_150, s1_ratio_150,
-  s1_vv_40, s1_vh_40, s1_ratio_40,
+  s1_vv_20, s1_vh_20, s1_ratio_20,
   water_persist,
   elev_mean, slope_mean, tpi_mean, roughness_mean,
   lc_mode, lc_grass_frac, lc_wetland_frac, lc_cropland_frac, lc_tree_frac
