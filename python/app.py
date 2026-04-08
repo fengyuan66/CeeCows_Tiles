@@ -165,6 +165,217 @@ def train():
     })
 
 
+@app.route("/train_spatial_cv", methods=["POST"])
+def train_spatial_cv():
+    """
+    5-fold spatial cross-validation:
+    - Build KMeans spatial blobs once (same approach as 02_train_model.spatial_cluster_split)
+    - For each blob, train on the other 4 and validate on the held-out blob
+    This does NOT write model artifacts; it only returns fold metrics + summary.
+    """
+    if "training_csv" not in request.files:
+        return jsonify({"ok": False, "error": "Missing file: training_csv"}), 400
+    f = request.files["training_csv"]
+    if not f.filename:
+        return jsonify({"ok": False, "error": "No file selected"}), 400
+
+    threshold_mode = (request.form.get("threshold_mode") or "auto").strip().lower()
+    threshold_value = (request.form.get("threshold_value") or "").strip()
+    try:
+        threshold_value_f = float(threshold_value) if threshold_value else 0.5
+    except ValueError:
+        threshold_value_f = 0.5
+
+    try:
+        import numpy as np
+        import pandas as pd
+        from sklearn.cluster import KMeans
+        from sklearn.ensemble import RandomForestClassifier
+        from sklearn.metrics import (
+            accuracy_score,
+            balanced_accuracy_score,
+            confusion_matrix,
+            f1_score,
+            precision_recall_curve,
+            precision_score,
+            recall_score,
+            roc_auc_score,
+        )
+
+        # Reuse the same cleaning + feature logic as the CLI trainer to stay consistent.
+        import importlib
+
+        tm = importlib.import_module("02_train_model")
+        LABEL_COL = tm.LABEL_COL
+        FEATURE_COLS = tm.FEATURE_COLS
+
+        # Read CSV from upload stream
+        df = pd.read_csv(f.stream)
+        # Mirror CLI cleaning steps
+        debug_cols = [c for c in df.columns if str(c).startswith("debug_") or str(c).startswith("system:")]
+        if debug_cols:
+            df = df.drop(columns=debug_cols)
+        tm._parse_geo_to_lonlat(df)
+        for col in df.columns:
+            if pd.api.types.is_numeric_dtype(df[col]):
+                df[col] = df[col].replace(list(tm.NO_DATA_SENTINELS), np.nan)
+        tm.add_combo_features(df)
+
+        available = [c for c in FEATURE_COLS if c in df.columns]
+        if LABEL_COL not in df.columns:
+            return jsonify({"ok": False, "error": f"label column '{LABEL_COL}' not found in CSV"}), 400
+
+        df, available, _lc_mode_spec = tm.expand_lc_mode_categorical(df, available)
+
+        # Keep lon/lat for spatial clustering, but don't include them in X
+        coord_cols = [c for c in ("lon", "lat", "longitude", "latitude") if c in df.columns]
+        if not coord_cols:
+            return jsonify({"ok": False, "error": "No lon/lat columns found (and no .geo to parse). Spatial CV requires coordinates."}), 400
+        lon_col = "lon" if "lon" in df.columns else ("longitude" if "longitude" in df.columns else None)
+        lat_col = "lat" if "lat" in df.columns else ("latitude" if "latitude" in df.columns else None)
+        if lon_col is None or lat_col is None:
+            return jsonify({"ok": False, "error": "Could not determine lon/lat columns for spatial CV."}), 400
+
+        keep_cols = [LABEL_COL, lon_col, lat_col] + [c for c in available if c in df.columns]
+        df = df[keep_cols].copy()
+        available = [c for c in available if c in df.columns]
+
+        # Drop NaNs in features (same as CLI)
+        before = len(df)
+        df = df.dropna(subset=available)
+        dropped = before - len(df)
+        if len(df) < 10:
+            return jsonify({"ok": False, "error": f"Too few rows after cleaning ({len(df)})."}), 400
+
+        # Build spatial blobs once
+        coords = df[[lon_col, lat_col]].astype(float).values
+        valid = ~(np.isnan(coords).any(axis=1))
+        if valid.sum() < 10:
+            return jsonify({"ok": False, "error": "Too few valid coordinate rows for spatial CV."}), 400
+
+        n_clusters = 5
+        random_state = 42
+        km = KMeans(n_clusters=n_clusters, random_state=random_state, n_init=10)
+        df = df.copy()
+        df["_cluster"] = -1
+        df.loc[valid, "_cluster"] = km.fit_predict(coords[valid])
+        if (df["_cluster"] < 0).all():
+            return jsonify({"ok": False, "error": "Failed to assign spatial clusters (all -1)."}), 400
+
+        def pick_threshold(y_true: np.ndarray, prob: np.ndarray) -> float:
+            if threshold_mode == "constant":
+                t = float(threshold_value_f)
+                return t if 0.0 <= t <= 1.0 else 0.5
+            # auto: optimize F1 on training set
+            prec, rec, thresh = precision_recall_curve(y_true, prob, pos_label=1)
+            if thresh.size == 0:
+                return 0.5
+            f1 = 2 * prec * rec / (prec + rec + 1e-12)
+            # last element in prec/rec has no corresponding threshold
+            best_idx = int(np.nanargmax(f1[:-1])) if f1.size > 1 else 0
+            t = float(thresh[best_idx])
+            return t if 0.0 < t < 1.0 else 0.5
+
+        def fold_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float) -> dict:
+            y_pred = (y_prob >= threshold).astype(int)
+            cm = confusion_matrix(y_true, y_pred).tolist()
+            out = {
+                "accuracy": float(accuracy_score(y_true, y_pred)),
+                "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),
+                "f1_camp": float(f1_score(y_true, y_pred, average="binary", pos_label=1)),
+                "f1_non_camp": float(f1_score(y_true, y_pred, average="binary", pos_label=0)),
+                "precision_camp": float(precision_score(y_true, y_pred, zero_division=0, pos_label=1)),
+                "recall_camp": float(recall_score(y_true, y_pred, zero_division=0, pos_label=1)),
+                "precision_non_camp": float(precision_score(y_true, y_pred, zero_division=0, pos_label=0)),
+                "recall_non_camp": float(recall_score(y_true, y_pred, zero_division=0, pos_label=0)),
+                "support_camp": int((y_true == 1).sum()),
+                "support_non_camp": int((y_true == 0).sum()),
+                "confusion_matrix": cm,
+                "threshold": float(threshold),
+                "threshold_mode": "constant" if threshold_mode == "constant" else "auto",
+            }
+            try:
+                auc = float(roc_auc_score(y_true, y_prob))
+                # Some degenerate folds can yield NaN; browsers reject NaN in JSON.
+                out["auc"] = auc if np.isfinite(auc) else None
+            except ValueError:
+                out["auc"] = None
+            return out
+
+        folds = []
+        # Model config matches CLI
+        model_kwargs = dict(
+            n_estimators=500,
+            min_samples_leaf=3,
+            class_weight="balanced",
+            random_state=42,
+            n_jobs=-1,
+        )
+
+        for k in range(n_clusters):
+            test_mask = df["_cluster"].astype(int).values == k
+            train_mask = ~test_mask
+            if int(test_mask.sum()) == 0:
+                folds.append({"fold": k, "heldout_cluster": k, "skipped": True, "reason": "empty_cluster"})
+                continue
+            train_df = df.loc[train_mask]
+            test_df = df.loc[test_mask]
+            X_train = train_df[available].values.astype(np.float64)
+            y_train = train_df[LABEL_COL].values.astype(int)
+            X_test = test_df[available].values.astype(np.float64)
+            y_test = test_df[LABEL_COL].values.astype(int)
+
+            clf = RandomForestClassifier(**model_kwargs)
+            clf.fit(X_train, y_train)
+            p_train = clf.predict_proba(X_train)[:, 1]
+            t = pick_threshold(y_train, p_train)
+            p_test = clf.predict_proba(X_test)[:, 1]
+            m = fold_metrics(y_test, p_test, t)
+            m["fold"] = k
+            m["heldout_cluster"] = k
+            m["skipped"] = False
+            folds.append(m)
+
+        # Summary across non-skipped folds
+        valid_folds = [f for f in folds if not f.get("skipped")]
+        def mean_std(key: str):
+            vals = []
+            for f in valid_folds:
+                v = f.get(key)
+                if v is None:
+                    continue
+                try:
+                    vf = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if np.isfinite(vf):
+                    vals.append(vf)
+            if not vals:
+                return {"mean": None, "std": None}
+            arr = np.array(vals, dtype=float)
+            return {"mean": float(arr.mean()), "std": float(arr.std(ddof=0))}
+
+        summary = {
+            "n_rows": int(len(df)),
+            "dropped_nan_rows": int(dropped),
+            "n_clusters": int(n_clusters),
+            "threshold_mode": "constant" if threshold_mode == "constant" else "auto",
+            "threshold_value": float(threshold_value_f),
+            "metrics": {
+                "accuracy": mean_std("accuracy"),
+                "balanced_accuracy": mean_std("balanced_accuracy"),
+                "auc": mean_std("auc"),
+                "f1_camp": mean_std("f1_camp"),
+                "precision_camp": mean_std("precision_camp"),
+                "recall_camp": mean_std("recall_camp"),
+            },
+        }
+
+        return jsonify({"ok": True, "folds": folds, "summary": summary, "features_used": available})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
 @app.route("/score", methods=["POST"])
 def score():
     """Run scoring: expect 'scan_csv' file; optional 'model_file', 'columns_file'; form: top_pct, new_folder."""

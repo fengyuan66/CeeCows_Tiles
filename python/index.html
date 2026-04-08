@@ -132,6 +132,37 @@
   </section>
 
   <section>
+    <h2>1b. Spatial 5-fold cross-validation (new)</h2>
+    <p class="hint">
+      Runs the same <em>spatial blob</em> split as your current validation (K-Means on lon/lat), but exhaustively:
+      hold out each blob once (train on the other 4), and report fold-by-fold metrics. This does <strong>not</strong>
+      overwrite your trained model artifacts.
+    </p>
+    <label>Training CSV (required)</label>
+    <input type="file" id="cv_training_csv" accept=".csv" />
+    <fieldset style="margin-top:10px;">
+      <legend>Per-fold threshold</legend>
+      <label class="row">
+        <input type="radio" name="cv_threshold_mode" id="cv_th_mode_auto" value="auto" checked />
+        <span>Optimize threshold on each fold’s train split for max F1 (recommended)</span>
+      </label>
+      <label class="row">
+        <input type="radio" name="cv_threshold_mode" id="cv_th_mode_constant" value="constant" />
+        <span>
+          Use constant threshold:
+          <input type="number" id="cv_threshold_value" value="0.50" min="0" max="1" step="0.01" style="width:80px; margin-left:4px;" />
+        </span>
+      </label>
+    </fieldset>
+    <div class="row">
+      <button type="button" id="btn_spatial_cv">Run spatial 5-fold CV</button>
+    </div>
+    <div id="cv_log" class="log" style="display:none;"></div>
+    <div id="cv_summary" style="display:none; margin-top:10px;"></div>
+    <div id="cv_table_wrap" style="display:none; margin-top:10px;"></div>
+  </section>
+
+  <section>
     <h2>2. Score AOI (test model)</h2>
     <p class="hint">Upload the scan CSV from GEE (03_scan_aoi). Optionally override model/feature columns. Uses last trained model if you don’t upload.</p>
     <label>Scan CSV (required)</label>
@@ -481,10 +512,127 @@
       var btnTrain = document.getElementById('btn_train');
       var btnScore = document.getElementById('btn_score');
       var btnConvert = document.getElementById('btn_convert_paste');
+      var btnCv = document.getElementById('btn_spatial_cv');
       if (btnConvert) btnConvert.addEventListener('click', onConvertPaste);
       if (!btnTrain || !btnScore) return;
       btnTrain.addEventListener('click', onTrainClick);
       btnScore.addEventListener('click', onScoreClick);
+      if (btnCv) btnCv.addEventListener('click', onSpatialCvClick);
+    }
+
+    function showCvLog(text, isErr) {
+      const el = document.getElementById('cv_log');
+      el.textContent = text || '(no output)';
+      el.style.display = 'block';
+      el.className = 'log ' + (isErr ? 'err' : 'ok');
+    }
+
+    function fmtMeanStd(obj) {
+      if (!obj || obj.mean == null) return '—';
+      const mean = Number(obj.mean).toFixed(3);
+      const std = obj.std != null ? Number(obj.std).toFixed(3) : '—';
+      return mean + ' ± ' + std;
+    }
+
+    function renderCvResults(data) {
+      const summaryEl = document.getElementById('cv_summary');
+      const tableWrap = document.getElementById('cv_table_wrap');
+      summaryEl.style.display = 'block';
+      tableWrap.style.display = 'block';
+
+      const s = data.summary || {};
+      const m = (s.metrics || {});
+      summaryEl.innerHTML =
+        '<div style="padding:10px;border:1px solid #ddd;border-radius:6px;background:#fafafa;max-width:900px;">' +
+          '<div style="font-weight:600;margin-bottom:6px;">Summary (5 folds)</div>' +
+          '<div class="hint" style="margin:0;">Rows used: <code>' + (s.n_rows ?? '—') + '</code>' +
+          (s.dropped_nan_rows ? (' · Dropped NaN rows: <code>' + s.dropped_nan_rows + '</code>') : '') +
+          ' · Threshold mode: <code>' + (s.threshold_mode || 'auto') + '</code></div>' +
+          '<div style="margin-top:8px;font-family:monospace;font-size:12px;line-height:1.55;">' +
+            'accuracy: ' + fmtMeanStd(m.accuracy) + '<br/>' +
+            'balanced_accuracy: ' + fmtMeanStd(m.balanced_accuracy) + '<br/>' +
+            'auc: ' + fmtMeanStd(m.auc) + '<br/>' +
+            'f1_camp: ' + fmtMeanStd(m.f1_camp) + '<br/>' +
+            'precision_camp: ' + fmtMeanStd(m.precision_camp) + '<br/>' +
+            'recall_camp: ' + fmtMeanStd(m.recall_camp) +
+          '</div>' +
+        '</div>';
+
+      const folds = data.folds || [];
+      let html = '<table class="confusion-matrix" style="width:100%;max-width:900px;">' +
+        '<thead><tr>' +
+          '<th>Fold (held-out blob)</th>' +
+          '<th>n camp</th><th>n non-camp</th>' +
+          '<th>accuracy</th><th>bal_acc</th><th>auc</th>' +
+          '<th>f1_camp</th><th>prec_camp</th><th>rec_camp</th>' +
+          '<th>threshold</th>' +
+        '</tr></thead><tbody>';
+      folds.forEach(f => {
+        if (f.skipped) {
+          html += '<tr><td>' + f.fold + '</td><td colspan="9" style="text-align:left;color:#666;">skipped: ' + (f.reason || 'unknown') + '</td></tr>';
+          return;
+        }
+        function n(v) { return (v == null || isNaN(v)) ? '—' : Number(v).toFixed(3); }
+        html += '<tr>' +
+          '<td>' + f.fold + '</td>' +
+          '<td>' + (f.support_camp ?? '—') + '</td>' +
+          '<td>' + (f.support_non_camp ?? '—') + '</td>' +
+          '<td>' + n(f.accuracy) + '</td>' +
+          '<td>' + n(f.balanced_accuracy) + '</td>' +
+          '<td>' + (f.auc == null ? '—' : n(f.auc)) + '</td>' +
+          '<td>' + n(f.f1_camp) + '</td>' +
+          '<td>' + n(f.precision_camp) + '</td>' +
+          '<td>' + n(f.recall_camp) + '</td>' +
+          '<td>' + n(f.threshold) + '</td>' +
+        '</tr>';
+      });
+      html += '</tbody></table>';
+      html += '<p class="hint" style="max-width:900px;">Note: “Fold” is the K-Means blob id (0–4). The blobs are determined from your lon/lat and seed 42; ids are arbitrary labels.</p>';
+      tableWrap.innerHTML = html;
+    }
+
+    async function onSpatialCvClick() {
+      const input = document.getElementById('cv_training_csv');
+      if (!input.files.length) { showCvLog('Please select a training CSV file.', true); return; }
+      const btn = document.getElementById('btn_spatial_cv');
+      const fd = new FormData();
+      fd.append('training_csv', input.files[0]);
+      const modeEl = document.querySelector('input[name="cv_threshold_mode"]:checked');
+      const mode = modeEl ? modeEl.value : 'auto';
+      fd.append('threshold_mode', mode);
+      if (mode === 'constant') {
+        fd.append('threshold_value', document.getElementById('cv_threshold_value').value);
+      }
+
+      document.getElementById('cv_summary').style.display = 'none';
+      document.getElementById('cv_table_wrap').style.display = 'none';
+      showCvLog('Running 5-fold spatial CV…');
+      btn.disabled = true;
+      btn.textContent = 'Running…';
+      try {
+        const r = await fetch('/train_spatial_cv', { method: 'POST', body: fd });
+        const text = await r.text();
+        if (!r.ok) {
+          showCvLog('Server error ' + r.status + ':\n' + text.slice(0, 2000), true);
+          return;
+        }
+        let data;
+        try { data = JSON.parse(text); } catch (e) {
+          showCvLog('Invalid response from server:\n' + text.slice(0, 1500), true);
+          return;
+        }
+        if (!data.ok) {
+          showCvLog(data.error || 'Spatial CV failed', true);
+          return;
+        }
+        showCvLog('OK. Rendered fold table below.', false);
+        renderCvResults(data);
+      } catch (e) {
+        showCvLog('Request failed: ' + e.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Run spatial 5-fold CV';
+      }
     }
     async function onTrainClick() {
       const input = document.getElementById('training_csv');
