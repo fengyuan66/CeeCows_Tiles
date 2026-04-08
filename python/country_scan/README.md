@@ -5,7 +5,7 @@ Automated tile-based GEE scan + scoring over South Sudan.
 ## Pipeline (where the scan script plugs in)
 
 1. **Grid** (`grid.py`): ~10 km × 10 km tiles over South Sudan, each with a unique `tile_id` (e.g. `SS_0_0`).
-2. **Per-tile GEE scan** (`gee_scan_tile.py`): For each selected tile, **AOI = tile geometry**. The same logic as `gee/03_scan_aoi.js` is run via the Earth Engine Python API—**no change to features, buffers, reducers, or output columns**. Export runs as `Export.table.toDrive` (folder `GEEFinal`).
+2. **Per-tile GEE scan** (`gee_scan_tile.py`): For each selected tile, **AOI = tile geometry**. The pipeline mirrors `gee/03_scan_aoi.js` (buffers, reducers, `EXPORT_COLUMNS`) via the Earth Engine Python API; keep this file in sync when `03_scan_aoi.js` changes. Export runs as `Export.table.toDrive` (folder `GEEFinal`).
 3. **Wait + optional download**: Poll the export task until complete. If Google Drive API credentials are configured, the CSV is downloaded automatically; otherwise you can download it from the Drive folder and place it in the run directory as `scan_<tile_id>.csv`.
 4. **Scoring** (`run_scan.py` calls `03_score_aoi.py`): Your **existing** scoring script is run on each tile CSV with the same model and feature columns. No changes to `03_score_aoi.py`.
 5. **Merge**: Tile-level `scored_grid.csv` outputs are concatenated with a `tile_id` column into `combined_results.csv` (and optional `combined_results.geojson`).

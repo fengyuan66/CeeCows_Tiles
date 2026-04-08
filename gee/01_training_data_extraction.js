@@ -20,7 +20,12 @@ var RADIUS_75  = 75;   // core (NDVI/BSI/NBR2)
 var RADIUS_150 = 150;  // primary optical + SAR
 var RADIUS_300 = 300;  // single NDVI for 300−150 contrast
 var RADIUS_100 = 100;
-var TILE_SCALE = 4;  // 2–16: more = faster (uses more parallel workers), higher quota use
+// Tile subdivision for reduceRegions (2–16). Higher = faster but more *parallel* tile work.
+// If you see "Too many concurrent aggregations" (GEE caps simultaneous reduction fan-out, esp. in the
+// interactive Code Editor), try TILE_SCALE = 2 or 1, and/or rely on Export.table.toDrive (batch
+// tasks), not getInfo()/print on the full table. Combined multi-band reduceRegions below also lowers
+// aggregation count without changing values.
+var TILE_SCALE = 4;
 
 // ---------- PASTE YOUR COORDINATES AND LABELS HERE ----------
 // One row per point: [ longitude, latitude, label ]
@@ -278,19 +283,18 @@ fc = mergePropMultiKey(fc, fcWet, 'wetness_freq', ['wetness_freq', 'mean'], 'deb
 var fcWp = waterPersistImg.reduceRegions({ collection: pts150, reducer: ee.Reducer.mean(), scale: 30, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
 fc = mergePropMultiKey(fc, fcWp, 'water_persist', ['mean', 'water_persist', 'occurrence'], 'debug_water_persist_why');
 
-// ----- 20 m tight core: NBR2, BSI -----
-var fc20nbr2 = s2Img.select('nbr2_med').reduceRegions({ collection: pts20, reducer: ee.Reducer.median().setOutputs(['nbr2_med_20']), scale: SCALE_S2, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
-var fc20bsi  = s2Img.select('bsi_med').reduceRegions({  collection: pts20, reducer: ee.Reducer.median().setOutputs(['bsi_med_20']),  scale: SCALE_S2, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
-fc = mergeProp(fc, fc20nbr2, 'nbr2_med_20', 'nbr2_med_20');
-fc = mergeProp(fc, fc20bsi,  'bsi_med_20',  'bsi_med_20');
+// ----- 20 m tight core: NBR2, BSI (one reduceRegions = fewer concurrent aggregations than two) -----
+var s2_20 = s2Img.select(['nbr2_med', 'bsi_med'], ['nbr2_med_20', 'bsi_med_20']);
+var fc20 = s2_20.reduceRegions({ collection: pts20, reducer: ee.Reducer.median(), scale: SCALE_S2, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
+fc = mergeProp(fc, fc20, 'nbr2_med_20', 'nbr2_med_20');
+fc = mergeProp(fc, fc20, 'bsi_med_20', 'bsi_med_20');
 
-// ----- 75 m core: NDVI, BSI, NBR2 -----
-var fc75ndvi = s2Img.select('ndvi_med').reduceRegions({ collection: pts75, reducer: ee.Reducer.median().setOutputs(['ndvi_med_75']), scale: SCALE_S2, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
-var fc75bsi  = s2Img.select('bsi_med').reduceRegions({  collection: pts75, reducer: ee.Reducer.median().setOutputs(['bsi_med_75']),  scale: SCALE_S2, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
-var fc75nbr2 = s2Img.select('nbr2_med').reduceRegions({ collection: pts75, reducer: ee.Reducer.median().setOutputs(['nbr2_med_75']), scale: SCALE_S2, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
-fc = mergeProp(fc, fc75ndvi, 'ndvi_med_75', 'ndvi_med_75');
-fc = mergeProp(fc, fc75bsi,  'bsi_med_75',  'bsi_med_75');
-fc = mergeProp(fc, fc75nbr2, 'nbr2_med_75', 'nbr2_med_75');
+// ----- 75 m core: NDVI, BSI, NBR2 (single reduceRegions over 3 bands) -----
+var s2_75 = s2Img.select(['ndvi_med', 'bsi_med', 'nbr2_med'], ['ndvi_med_75', 'bsi_med_75', 'nbr2_med_75']);
+var fc75 = s2_75.reduceRegions({ collection: pts75, reducer: ee.Reducer.median(), scale: SCALE_S2, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
+fc = mergeProp(fc, fc75, 'ndvi_med_75', 'ndvi_med_75');
+fc = mergeProp(fc, fc75, 'bsi_med_75', 'bsi_med_75');
+fc = mergeProp(fc, fc75, 'nbr2_med_75', 'nbr2_med_75');
 
 // ----- 300 m: single NDVI layer only (for 300−150 contrast) -----
 var r300ndvi = ee.Reducer.median().setOutputs(['ndvi_med_300']);
@@ -341,12 +345,11 @@ var s1Col = ee.ImageCollection('COPERNICUS/S1_GRD')
 print('S1 count', s1Col.size());
 // S1 GRD values are ALREADY in dB — no toDb conversion needed
 var s1Med = s1Col.mean();  // mean composite (already dB)
-var fcS1vv = s1Med.select('VV').reduceRegions(
-  { collection: pts150, reducer: ee.Reducer.mean().setOutputs(['s1_vv_med_150m']), scale: SCALE_S1, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
-var fcS1vh = s1Med.select('VH').reduceRegions(
-  { collection: pts150, reducer: ee.Reducer.mean().setOutputs(['s1_vh_med_150m']), scale: SCALE_S1, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
-fc = mergeProp(fc, fcS1vv, 's1_vv_med_150m', 's1_vv_med_150m');
-fc = mergeProp(fc, fcS1vh, 's1_vh_med_150m', 's1_vh_med_150m');
+var s1_150 = s1Med.select(['VV', 'VH'], ['s1_vv_med_150m', 's1_vh_med_150m']);
+var fcS1_150 = s1_150.reduceRegions(
+  { collection: pts150, reducer: ee.Reducer.mean(), scale: SCALE_S1, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
+fc = mergeProp(fc, fcS1_150, 's1_vv_med_150m', 's1_vv_med_150m');
+fc = mergeProp(fc, fcS1_150, 's1_vh_med_150m', 's1_vh_med_150m');
 // VV/VH ratio 150m: dB difference
 fc = fc.map(function(f) {
   var vv = f.get('s1_vv_med_150m');
@@ -358,13 +361,12 @@ fc = fc.map(function(f) {
   return f.set('s1_vv_vh_ratio_150m', ratio);
 });
 
-// ----- SAR 20 m: VV, VH, ratio -----
-var fcS1vv20 = s1Med.select('VV').reduceRegions(
-  { collection: pts20, reducer: ee.Reducer.mean().setOutputs(['s1_vv_med_20m']), scale: SCALE_S1, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
-var fcS1vh20 = s1Med.select('VH').reduceRegions(
-  { collection: pts20, reducer: ee.Reducer.mean().setOutputs(['s1_vh_med_20m']), scale: SCALE_S1, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
-fc = mergeProp(fc, fcS1vv20, 's1_vv_med_20m', 's1_vv_med_20m');
-fc = mergeProp(fc, fcS1vh20, 's1_vh_med_20m', 's1_vh_med_20m');
+// ----- SAR 20 m: VV, VH (one reduceRegions for both bands) -----
+var s1_20 = s1Med.select(['VV', 'VH'], ['s1_vv_med_20m', 's1_vh_med_20m']);
+var fcS1_20 = s1_20.reduceRegions(
+  { collection: pts20, reducer: ee.Reducer.mean(), scale: SCALE_S1, maxPixelsPerRegion: 1e9, tileScale: TILE_SCALE });
+fc = mergeProp(fc, fcS1_20, 's1_vv_med_20m', 's1_vv_med_20m');
+fc = mergeProp(fc, fcS1_20, 's1_vh_med_20m', 's1_vh_med_20m');
 fc = fc.map(function(f) {
   var vv = f.get('s1_vv_med_20m');
   var vh = f.get('s1_vh_med_20m');

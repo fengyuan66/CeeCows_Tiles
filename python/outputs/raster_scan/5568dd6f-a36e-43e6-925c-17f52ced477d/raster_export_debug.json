@@ -1,0 +1,179 @@
+{
+  "ee_project": "research-survey-11aa2",
+  "drive_folder": "GEEFinal",
+  "preflight": {
+    "static_config": {
+      "gee_raster_export_py": "C:\\Users\\Harry\\Documents\\NW\\CeeCows_Tiles\\python\\gee_raster_export.py",
+      "scan_window": {
+        "start": "2024-04-25",
+        "end": "2024-12-30"
+      },
+      "s2_cloud_thresh": 30,
+      "wetness_thresh": 0,
+      "low_ndvi_thresh": 0.2,
+      "scale_s1_stack_m": 10,
+      "export_strategy": "single_image_to_drive",
+      "export_task": "41-band stack at user scale_m (Sentinel-2 / SAR / DEM / LC / water_persist)",
+      "gee_kernel_limit_px": 512,
+      "focal_radii_m": {
+        "RADIUS_20": 20,
+        "RADIUS_75": 75,
+        "RADIUS_100": 100,
+        "RADIUS_150": 150,
+        "RADIUS_300": 300
+      },
+      "raster_band_names": [
+        "ndvi_med",
+        "ndre_med",
+        "savi_med",
+        "ndvi_p10",
+        "low_ndvi_frac",
+        "ndmi_med",
+        "ndwi_med",
+        "mndwi_med",
+        "wetness_freq",
+        "bsi_med",
+        "nbr2_med",
+        "ndvi_med_75",
+        "bsi_med_75",
+        "nbr2_med_75",
+        "nbr2_med_20",
+        "bsi_med_20",
+        "ndvi_med_300",
+        "ndvi_300_minus_150",
+        "ndvi_150_minus_75",
+        "bsi_75_minus_150",
+        "bsi_75_minus_20",
+        "bsi_150_minus_20",
+        "nbr2_75_minus_20",
+        "nbr2_150_minus_75",
+        "nbr2_150_minus_20",
+        "s1_vv_med_150m",
+        "s1_vh_med_150m",
+        "s1_vv_vh_ratio_150m",
+        "s1_vv_med_20m",
+        "s1_vh_med_20m",
+        "s1_vv_vh_ratio_20m",
+        "water_persist",
+        "elev_mean",
+        "slope_mean",
+        "tpi_mean",
+        "roughness_mean",
+        "lc_mode",
+        "lc_grass_frac",
+        "lc_wetland_frac",
+        "lc_cropland_frac",
+        "lc_tree_frac"
+      ],
+      "raster_band_count": 41
+    },
+    "export_request": {
+      "scale_m": 10.0,
+      "max_pixels": 10000000000000.0,
+      "file_format": "GeoTIFF"
+    },
+    "kernel_pixel_estimates": {
+      "euclidean_7500m_at_export_scale_px_radius": 750,
+      "euclidean_7500m_at_s2_stack_scale_px_radius": 750,
+      "compare_to_gee_limit": "Kernel width ~ 2*radius+1; if >> 512, GEE may reject."
+    },
+    "notes": [
+      "AOI size does not change per-pixel kernel width; huge AOIs only increase runtime/quota."
+    ],
+    "aoi": {
+      "type": "Polygon",
+      "bounds": {
+        "geodesic": false,
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              32.436447,
+              6.974315
+            ],
+            [
+              32.864914,
+              6.974315
+            ],
+            [
+              32.864914,
+              7.183167
+            ],
+            [
+              32.436447,
+              7.183167
+            ],
+            [
+              32.436447,
+              6.974315
+            ]
+          ]
+        ]
+      },
+      "area_m2": 956030163.4579608,
+      "centroid": {
+        "type": "Point",
+        "coordinates": [
+          32.65435639691574,
+          7.075574329195406
+        ]
+      }
+    },
+    "s2_median_composite_band0": {
+      "projection": {
+        "type": "Projection",
+        "crs": "EPSG:4326",
+        "transform": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    "jrc_gsw_occurrence_band0": {
+      "projection": {
+        "type": "Projection",
+        "crs": "EPSG:4326",
+        "transform": [
+          0.00026949458523585647,
+          0,
+          -180.00001488697754,
+          0,
+          -0.00026949458523585647,
+          84.00011474509029
+        ]
+      }
+    }
+  },
+  "gee_task_status_after_start": {
+    "export": {
+      "state": "READY",
+      "description": "camp_raster_78ae07e112c1",
+      "priority": 100,
+      "creation_timestamp_ms": 1775617100084,
+      "update_timestamp_ms": 1775617100084,
+      "start_timestamp_ms": 0,
+      "task_type": "EXPORT_IMAGE",
+      "id": "6GVQE4RF3QFIEG6T6Y3VD45A",
+      "name": "projects/research-survey-11aa2/operations/6GVQE4RF3QFIEG6T6Y3VD45A"
+    }
+  },
+  "gee_task_status_on_failure": {
+    "export": {
+      "state": "FAILED",
+      "description": "camp_raster_78ae07e112c1",
+      "priority": 100,
+      "creation_timestamp_ms": 1775617100084,
+      "update_timestamp_ms": 1775618702986,
+      "start_timestamp_ms": 1775617108464,
+      "task_type": "EXPORT_IMAGE",
+      "attempt": 1,
+      "error_message": "Not enough space in Google Drive (need 1.4GB for this export).",
+      "id": "6GVQE4RF3QFIEG6T6Y3VD45A",
+      "name": "projects/research-survey-11aa2/operations/6GVQE4RF3QFIEG6T6Y3VD45A"
+    }
+  }
+}

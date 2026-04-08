@@ -1,20 +1,22 @@
 """
-GEE scan for one tile: same features, buffers, reducers, and output columns as 03_scan_aoi.js.
-This module plugs into the country-scan pipeline: for each selected tile we set AOI = tile
-geometry and run this scan, then export to Drive. No changes to the scan logic itself.
+GEE point-grid scan for one tile: mirrors gee/03_scan_aoi.js (buffers, reducers, EXPORT_COLUMNS).
+
+Country scan uses this for per-tile CSV exports. Raster scan (gee_raster_export) is the preferred
+production path; this stack is kept aligned with 03_scan_aoi.js for regression testing and QA.
 """
 from __future__ import annotations
 
 import ee
 
-# Same configuration as gee/03_scan_aoi.js — do not change
-SCAN_START = "2023-01-01"
-SCAN_END = "2024-12-31"
+# Same configuration as gee/03_scan_aoi.js (keep in sync when that script changes)
+SCAN_START = "2024-04-25"
+SCAN_END = "2024-12-30"
 S2_CLOUD_THRESH = 30
 LOW_NDVI_THRESH = 0.2
 WETNESS_THRESH = 0
 SCALE_S2 = 10
 SCALE_S1 = 10
+RADIUS_20 = 20
 RADIUS_75 = 75
 RADIUS_150 = 150
 RADIUS_300 = 300
@@ -23,18 +25,52 @@ TILE_SCALE = 4
 CELL_SIZE_M = 300
 NO_DATA = -9999
 
-# Export column order (must match 03_scan_aoi.js and feature_columns.json inputs)
+# Same order as gee/03_scan_aoi.js exportColumns (grid scan CSV ↔ training / scoring column names)
 EXPORT_COLUMNS = [
-    "grid_id", "lon", "lat",
-    "ndvi_med", "ndre_med", "savi_med", "ndvi_p10", "low_ndvi_frac",
-    "ndmi_med", "ndwi_med", "mndwi_med", "wetness_freq",
-    "bsi_med", "nbr2_med",
-    "ndvi_med_75", "bsi_med_75",
-    "ndvi_med_300", "ndvi_300_minus_150", "bsi_75_minus_150",
-    "s1_vv_med_150m", "s1_vh_med_150m", "s1_vv_vh_ratio_150m",
+    "grid_id",
+    "lon",
+    "lat",
+    "ndvi_med",
+    "ndre_med",
+    "savi_med",
+    "ndvi_p10",
+    "low_ndvi_frac",
+    "ndmi_med",
+    "ndwi_med",
+    "mndwi_med",
+    "wetness_freq",
+    "bsi_med",
+    "nbr2_med",
+    "ndvi_med_75",
+    "bsi_med_75",
+    "nbr2_med_75",
+    "nbr2_med_20",
+    "bsi_med_20",
+    "ndvi_med_300",
+    "ndvi_300_minus_150",
+    "ndvi_150_minus_75",
+    "bsi_75_minus_150",
+    "bsi_75_minus_20",
+    "bsi_150_minus_20",
+    "nbr2_75_minus_20",
+    "nbr2_150_minus_75",
+    "nbr2_150_minus_20",
+    "s1_vv_med_150m",
+    "s1_vh_med_150m",
+    "s1_vv_vh_ratio_150m",
+    "s1_vv_med_20m",
+    "s1_vh_med_20m",
+    "s1_vv_vh_ratio_20m",
     "water_persist",
-    "elev_mean", "slope_mean", "tpi_mean", "roughness_mean",
-    "lc_mode", "lc_grass_frac", "lc_wetland_frac", "lc_cropland_frac", "lc_tree_frac",
+    "elev_mean",
+    "slope_mean",
+    "tpi_mean",
+    "roughness_mean",
+    "lc_mode",
+    "lc_grass_frac",
+    "lc_wetland_frac",
+    "lc_cropland_frac",
+    "lc_tree_frac",
 ]
 
 
@@ -87,8 +123,8 @@ def _get_wetness_freq(start, end):
 def build_scan_fc(aoi_geom, tile_id: str):
     """
     Build the scan FeatureCollection for the given AOI (tile geometry).
-    Same logic as 03_scan_aoi.js: grid of 300 m cells, same buffers (75/150/300/100 m),
-    same reducers and formulas. Returns ee.FeatureCollection ready for export.
+    Same logic as gee/03_scan_aoi.js: grid of CELL_SIZE_M cells, buffers 20/75/150/300/100 m,
+    same reducers and contrast formulas. Returns ee.FeatureCollection ready for export.
     """
     # Grid over AOI (same as JS makeGrid + GRID_POINTS)
     proj = ee.Projection("EPSG:4326").atScale(CELL_SIZE_M)
@@ -150,6 +186,7 @@ def build_scan_fc(aoi_geom, tile_id: str):
 
         return grid_points.map(_buf)
 
+    pts20 = buf(RADIUS_20)
     pts75 = buf(RADIUS_75)
     pts150 = buf(RADIUS_150)
     pts300 = buf(RADIUS_300)
@@ -217,7 +254,25 @@ def build_scan_fc(aoi_geom, tile_id: str):
     )
     fc = merge_prop_multi(fc, fc_wp, "water_persist", ["mean", "water_persist", "occurrence"])
 
-    # 75 m
+    # 20 m tight core: NBR2, BSI (same as 03_scan_aoi.js)
+    fc_20_nbr2 = s2_img.select("nbr2_med").reduceRegions(
+        collection=pts20,
+        reducer=ee.Reducer.median().setOutputs(["nbr2_med_20"]),
+        scale=SCALE_S2,
+        maxPixelsPerRegion=1e9,
+        tileScale=TILE_SCALE,
+    )
+    fc_20_bsi = s2_img.select("bsi_med").reduceRegions(
+        collection=pts20,
+        reducer=ee.Reducer.median().setOutputs(["bsi_med_20"]),
+        scale=SCALE_S2,
+        maxPixelsPerRegion=1e9,
+        tileScale=TILE_SCALE,
+    )
+    fc = merge_prop(fc, fc_20_nbr2, "nbr2_med_20", "nbr2_med_20")
+    fc = merge_prop(fc, fc_20_bsi, "bsi_med_20", "bsi_med_20")
+
+    # 75 m core: NDVI, BSI, NBR2
     fc_75_ndvi = s2_img.select("ndvi_med").reduceRegions(
         collection=pts75,
         reducer=ee.Reducer.median().setOutputs(["ndvi_med_75"]),
@@ -232,8 +287,16 @@ def build_scan_fc(aoi_geom, tile_id: str):
         maxPixelsPerRegion=1e9,
         tileScale=TILE_SCALE,
     )
+    fc_75_nbr2 = s2_img.select("nbr2_med").reduceRegions(
+        collection=pts75,
+        reducer=ee.Reducer.median().setOutputs(["nbr2_med_75"]),
+        scale=SCALE_S2,
+        maxPixelsPerRegion=1e9,
+        tileScale=TILE_SCALE,
+    )
     fc = merge_prop(fc, fc_75_ndvi, "ndvi_med_75", "ndvi_med_75")
     fc = merge_prop(fc, fc_75_bsi, "bsi_med_75", "bsi_med_75")
+    fc = merge_prop(fc, fc_75_nbr2, "nbr2_med_75", "nbr2_med_75")
 
     # 300 m NDVI
     fc_300_ndvi = s2_img.select("ndvi_med").reduceRegions(
@@ -245,31 +308,37 @@ def build_scan_fc(aoi_geom, tile_id: str):
     )
     fc = merge_prop(fc, fc_300_ndvi, "ndvi_med_300", "ndvi_med_300")
 
-    # Contrasts (ndvi_300_minus_150, bsi_75_minus_150)
+    def _diff(a, b):
+        return ee.Algorithms.If(
+            ee.Algorithms.IsEqual(a, None),
+            NO_DATA,
+            ee.Algorithms.If(
+                ee.Algorithms.IsEqual(b, None),
+                NO_DATA,
+                ee.Number(a).subtract(ee.Number(b)),
+            ),
+        )
+
     def add_contrasts(f):
         n300 = f.get("ndvi_med_300")
         n150 = f.get("ndvi_med")
-        b75 = f.get("bsi_med_75")
+        n75 = f.get("ndvi_med_75")
         b150 = f.get("bsi_med")
-        ndvi_diff = ee.Algorithms.If(
-            ee.Algorithms.IsEqual(n300, None),
-            NO_DATA,
-            ee.Algorithms.If(
-                ee.Algorithms.IsEqual(n150, None),
-                NO_DATA,
-                ee.Number(n300).subtract(ee.Number(n150)),
-            ),
+        b75 = f.get("bsi_med_75")
+        b20 = f.get("bsi_med_20")
+        nb150 = f.get("nbr2_med")
+        nb75 = f.get("nbr2_med_75")
+        nb20 = f.get("nbr2_med_20")
+        return (
+            f.set("ndvi_300_minus_150", _diff(n300, n150))
+            .set("ndvi_150_minus_75", _diff(n150, n75))
+            .set("bsi_75_minus_150", _diff(b75, b150))
+            .set("bsi_75_minus_20", _diff(b75, b20))
+            .set("bsi_150_minus_20", _diff(b150, b20))
+            .set("nbr2_75_minus_20", _diff(nb75, nb20))
+            .set("nbr2_150_minus_75", _diff(nb150, nb75))
+            .set("nbr2_150_minus_20", _diff(nb150, nb20))
         )
-        bsi_diff = ee.Algorithms.If(
-            ee.Algorithms.IsEqual(b75, None),
-            NO_DATA,
-            ee.Algorithms.If(
-                ee.Algorithms.IsEqual(b150, None),
-                NO_DATA,
-                ee.Number(b75).subtract(ee.Number(b150)),
-            ),
-        )
-        return f.set("ndvi_300_minus_150", ndvi_diff).set("bsi_75_minus_150", bsi_diff)
 
     fc = fc.map(add_contrasts)
 
@@ -301,7 +370,7 @@ def build_scan_fc(aoi_geom, tile_id: str):
     fc = merge_prop(fc, fc_s1_vv, "s1_vv_med_150m", "s1_vv_med_150m")
     fc = merge_prop(fc, fc_s1_vh, "s1_vh_med_150m", "s1_vh_med_150m")
 
-    def add_ratio(f):
+    def add_ratio_150(f):
         vv = f.get("s1_vv_med_150m")
         vh = f.get("s1_vh_med_150m")
         ratio = ee.Algorithms.If(
@@ -315,7 +384,41 @@ def build_scan_fc(aoi_geom, tile_id: str):
         )
         return f.set("s1_vv_vh_ratio_150m", ratio)
 
-    fc = fc.map(add_ratio)
+    fc = fc.map(add_ratio_150)
+
+    # SAR 20 m
+    fc_s1_vv_20 = s1_med.select("VV").reduceRegions(
+        collection=pts20,
+        reducer=ee.Reducer.mean().setOutputs(["s1_vv_med_20m"]),
+        scale=SCALE_S1,
+        maxPixelsPerRegion=1e9,
+        tileScale=TILE_SCALE,
+    )
+    fc_s1_vh_20 = s1_med.select("VH").reduceRegions(
+        collection=pts20,
+        reducer=ee.Reducer.mean().setOutputs(["s1_vh_med_20m"]),
+        scale=SCALE_S1,
+        maxPixelsPerRegion=1e9,
+        tileScale=TILE_SCALE,
+    )
+    fc = merge_prop(fc, fc_s1_vv_20, "s1_vv_med_20m", "s1_vv_med_20m")
+    fc = merge_prop(fc, fc_s1_vh_20, "s1_vh_med_20m", "s1_vh_med_20m")
+
+    def add_ratio_20(f):
+        vv = f.get("s1_vv_med_20m")
+        vh = f.get("s1_vh_med_20m")
+        ratio = ee.Algorithms.If(
+            ee.Algorithms.IsEqual(vv, None),
+            NO_DATA,
+            ee.Algorithms.If(
+                ee.Algorithms.IsEqual(vh, None),
+                NO_DATA,
+                ee.Number(vv).subtract(ee.Number(vh)),
+            ),
+        )
+        return f.set("s1_vv_vh_ratio_20m", ratio)
+
+    fc = fc.map(add_ratio_20)
 
     # DEM 100 m
     fc_dem = dem_img.reduceRegions(
