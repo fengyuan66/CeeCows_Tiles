@@ -50,7 +50,7 @@ def _max_upload_bytes_from_env() -> int:
             return int(float(raw.strip()) * 1024 * 1024)
         except ValueError:
             pass
-    return 2048 * 1024 * 1024  # 2 GB default — large multi-band GeoTIFF uploads
+    return 4096 * 1024 * 1024  # 4 GB default — large multi-band GeoTIFF uploads
 
 
 app = Flask(__name__)
@@ -165,13 +165,44 @@ def train():
     })
 
 
+def _pure_class_spatial_groups(coords, y, n_splits: int, random_state: int = 42):
+    """
+    Build spatial clusters separately for camp vs non-camp so each group is class-pure.
+    StratifiedGroupKFold can then assign groups to folds with balanced class counts.
+    """
+    import numpy as np
+    from sklearn.cluster import KMeans
+
+    groups = np.zeros(len(y), dtype=np.int64)
+    next_gid = 0
+    for label in (0, 1):
+        mask = y == label
+        idxs = np.where(mask)[0]
+        if len(idxs) == 0:
+            continue
+        sub = coords[idxs]
+        n_sub = len(idxs)
+        n_g = max(n_splits, min(max(1, n_sub // 3), 60))
+        n_g = min(n_g, n_sub)
+        if n_g <= 1:
+            labels_sub = np.zeros(n_sub, dtype=int)
+        else:
+            km = KMeans(n_clusters=n_g, random_state=random_state, n_init=10)
+            labels_sub = km.fit_predict(sub)
+        for j, row_idx in enumerate(idxs):
+            groups[row_idx] = next_gid + int(labels_sub[j])
+        next_gid += int(labels_sub.max()) + 1
+    return groups
+
+
 @app.route("/train_spatial_cv", methods=["POST"])
 def train_spatial_cv():
     """
-    5-fold spatial cross-validation:
-    - Build KMeans spatial blobs once (same approach as 02_train_model.spatial_cluster_split)
-    - For each blob, train on the other 4 and validate on the held-out blob
-    This does NOT write model artifacts; it only returns fold metrics + summary.
+    5-fold stratified spatial cross-validation:
+    - Build class-pure spatial groups (KMeans on lon/lat within camp and within non-camp)
+    - StratifiedGroupKFold assigns whole groups to folds so each test fold has similar
+      camp vs non-camp proportions (avoids empty-camp folds from a single mixed KMeans blob)
+    This does NOT write model artifacts; it only returns fold metrics + summary + fold_geojson.
     """
     if "training_csv" not in request.files:
         return jsonify({"ok": False, "error": "Missing file: training_csv"}), 400
@@ -189,7 +220,6 @@ def train_spatial_cv():
     try:
         import numpy as np
         import pandas as pd
-        from sklearn.cluster import KMeans
         from sklearn.ensemble import RandomForestClassifier
         from sklearn.metrics import (
             accuracy_score,
@@ -201,6 +231,7 @@ def train_spatial_cv():
             recall_score,
             roc_auc_score,
         )
+        from sklearn.model_selection import StratifiedGroupKFold
 
         # Reuse the same cleaning + feature logic as the CLI trainer to stay consistent.
         import importlib
@@ -247,20 +278,43 @@ def train_spatial_cv():
         if len(df) < 10:
             return jsonify({"ok": False, "error": f"Too few rows after cleaning ({len(df)})."}), 400
 
-        # Build spatial blobs once
         coords = df[[lon_col, lat_col]].astype(float).values
         valid = ~(np.isnan(coords).any(axis=1))
         if valid.sum() < 10:
             return jsonify({"ok": False, "error": "Too few valid coordinate rows for spatial CV."}), 400
 
-        n_clusters = 5
-        random_state = 42
-        km = KMeans(n_clusters=n_clusters, random_state=random_state, n_init=10)
-        df = df.copy()
-        df["_cluster"] = -1
-        df.loc[valid, "_cluster"] = km.fit_predict(coords[valid])
-        if (df["_cluster"] < 0).all():
-            return jsonify({"ok": False, "error": "Failed to assign spatial clusters (all -1)."}), 400
+        y_all = df[LABEL_COL].values.astype(int)
+        n_camp = int((y_all == 1).sum())
+        n_non = int((y_all == 0).sum())
+        n_splits = 5
+        if n_camp < n_splits or n_non < n_splits:
+            return jsonify(
+                {
+                    "ok": False,
+                    "error": (
+                        f"Stratified 5-fold CV needs at least {n_splits} samples in each class. "
+                        f"Got camp={n_camp}, non-camp={n_non}."
+                    ),
+                }
+            ), 400
+
+        groups = _pure_class_spatial_groups(coords, y_all, n_splits=n_splits, random_state=42)
+        n_groups = int(groups.max()) + 1 if len(groups) else 0
+
+        # Which fold each row is tested in (each row appears in exactly one test fold)
+        fold_of_row = np.full(len(df), -1, dtype=int)
+        X_dummy = np.zeros((len(df), 1))
+        sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=42)
+        try:
+            split_iter = list(sgkf.split(X_dummy, y_all, groups))
+        except ValueError as e:
+            return jsonify({"ok": False, "error": f"Could not build stratified spatial folds: {e}"}), 400
+
+        for fold_num, (_train_idx, test_idx) in enumerate(split_iter):
+            fold_of_row[test_idx] = fold_num
+
+        if (fold_of_row < 0).any():
+            return jsonify({"ok": False, "error": "Internal error: not all rows assigned to a CV fold."}), 500
 
         def pick_threshold(y_true: np.ndarray, prob: np.ndarray) -> float:
             if threshold_mode == "constant":
@@ -312,14 +366,9 @@ def train_spatial_cv():
             n_jobs=-1,
         )
 
-        for k in range(n_clusters):
-            test_mask = df["_cluster"].astype(int).values == k
-            train_mask = ~test_mask
-            if int(test_mask.sum()) == 0:
-                folds.append({"fold": k, "heldout_cluster": k, "skipped": True, "reason": "empty_cluster"})
-                continue
-            train_df = df.loc[train_mask]
-            test_df = df.loc[test_mask]
+        for k, (train_idx, test_idx) in enumerate(split_iter):
+            train_df = df.iloc[train_idx]
+            test_df = df.iloc[test_idx]
             X_train = train_df[available].values.astype(np.float64)
             y_train = train_df[LABEL_COL].values.astype(int)
             X_test = test_df[available].values.astype(np.float64)
@@ -332,9 +381,29 @@ def train_spatial_cv():
             p_test = clf.predict_proba(X_test)[:, 1]
             m = fold_metrics(y_test, p_test, t)
             m["fold"] = k
-            m["heldout_cluster"] = k
+            m["n_groups_train"] = int(len(np.unique(groups[train_idx])))
+            m["n_groups_test"] = int(len(np.unique(groups[test_idx])))
             m["skipped"] = False
             folds.append(m)
+
+        # GeoJSON for minimap: one point per row, colored by test fold; label encodes class
+        features = []
+        for i in range(len(df)):
+            features.append(
+                {
+                    "type": "Feature",
+                    "geometry": {
+                        "type": "Point",
+                        "coordinates": [float(df.iloc[i][lon_col]), float(df.iloc[i][lat_col])],
+                    },
+                    "properties": {
+                        "fold": int(fold_of_row[i]),
+                        "label": int(y_all[i]),
+                        "group": int(groups[i]),
+                    },
+                }
+            )
+        fold_geojson = {"type": "FeatureCollection", "features": features}
 
         # Summary across non-skipped folds
         valid_folds = [f for f in folds if not f.get("skipped")]
@@ -355,10 +424,24 @@ def train_spatial_cv():
             arr = np.array(vals, dtype=float)
             return {"mean": float(arr.mean()), "std": float(arr.std(ddof=0))}
 
+        fold_balance = []
+        for k in range(n_splits):
+            test_mask = fold_of_row == k
+            fold_balance.append(
+                {
+                    "fold": k,
+                    "n_camp": int((y_all[test_mask] == 1).sum()),
+                    "n_non_camp": int((y_all[test_mask] == 0).sum()),
+                }
+            )
+
         summary = {
             "n_rows": int(len(df)),
             "dropped_nan_rows": int(dropped),
-            "n_clusters": int(n_clusters),
+            "n_splits": int(n_splits),
+            "n_spatial_groups": int(n_groups),
+            "cv_method": "stratified_group_kfold_pure_class_kmeans_groups",
+            "fold_balance": fold_balance,
             "threshold_mode": "constant" if threshold_mode == "constant" else "auto",
             "threshold_value": float(threshold_value_f),
             "metrics": {
@@ -371,7 +454,15 @@ def train_spatial_cv():
             },
         }
 
-        return jsonify({"ok": True, "folds": folds, "summary": summary, "features_used": available})
+        return jsonify(
+            {
+                "ok": True,
+                "folds": folds,
+                "summary": summary,
+                "features_used": available,
+                "fold_geojson": fold_geojson,
+            }
+        )
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 

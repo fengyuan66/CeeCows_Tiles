@@ -134,9 +134,10 @@
   <section>
     <h2>1b. Spatial 5-fold cross-validation (new)</h2>
     <p class="hint">
-      Runs the same <em>spatial blob</em> split as your current validation (K-Means on lon/lat), but exhaustively:
-      hold out each blob once (train on the other 4), and report fold-by-fold metrics. This does <strong>not</strong>
-      overwrite your trained model artifacts.
+      Uses <strong>stratified spatial folds</strong>: points are grouped into <em>class-pure</em> spatial clusters
+      (K-Means on lon/lat separately for camp and for non-camp), then <code>StratifiedGroupKFold</code> assigns whole
+      groups to folds so each test fold has similar camp vs non-camp counts (avoids empty-camp folds). This does
+      <strong>not</strong> overwrite your trained model artifacts.
     </p>
     <label>Training CSV (required)</label>
     <input type="file" id="cv_training_csv" accept=".csv" />
@@ -159,6 +160,13 @@
     </div>
     <div id="cv_log" class="log" style="display:none;"></div>
     <div id="cv_summary" style="display:none; margin-top:10px;"></div>
+    <h3 style="margin-top:16px; font-size:1rem;">CV fold map</h3>
+    <p class="hint" style="max-width:900px;">Each point is colored by its <strong>test fold</strong> (0–4). <strong>Larger markers</strong> = camp; <strong>smaller</strong> = non-camp.</p>
+    <div id="cv_minimap_wrap">
+      <div id="cv_minimap" style="display:none; height:320px; width:100%; max-width:900px; border:1px solid #ccc;"></div>
+      <div id="cv_minimap_placeholder" class="minimap-placeholder">Run spatial CV to see fold assignments.</div>
+    </div>
+    <div id="cv_legend" style="display:none; margin-top:6px; font-size:0.8rem; max-width:900px;"></div>
     <div id="cv_table_wrap" style="display:none; margin-top:10px;"></div>
   </section>
 
@@ -534,6 +542,54 @@
       return mean + ' ± ' + std;
     }
 
+    const CV_FOLD_COLORS = ['#e41a1c', '#377eb8', '#4daf4a', '#984ea3', '#ff7f00'];
+    let cvMinimap = null;
+    let cvMinimapLayer = null;
+
+    function renderCvFoldMap(geojson) {
+      if (!geojson || !geojson.features || !geojson.features.length) return;
+      const mapEl = document.getElementById('cv_minimap');
+      const placeholder = document.getElementById('cv_minimap_placeholder');
+      const legendEl = document.getElementById('cv_legend');
+      placeholder.style.display = 'none';
+      mapEl.style.display = 'block';
+      legendEl.style.display = 'block';
+      legendEl.innerHTML = CV_FOLD_COLORS.map(function(c, i) {
+        return '<span style="display:inline-block;margin-right:12px;"><span style="display:inline-block;width:12px;height:12px;background:' + c + ';border-radius:50%;vertical-align:middle;margin-right:4px;"></span>Fold ' + i + '</span>';
+      }).join('');
+
+      if (!cvMinimap) {
+        cvMinimap = L.map('cv_minimap').setView([0, 0], 2);
+        const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '&copy; OpenStreetMap' });
+        const satellite = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { attribution: 'Esri' });
+        osm.addTo(cvMinimap);
+        L.control.layers({ 'Street': osm, 'Satellite': satellite }).addTo(cvMinimap);
+      }
+      if (cvMinimapLayer) cvMinimap.removeLayer(cvMinimapLayer);
+
+      cvMinimapLayer = L.geoJSON(geojson, {
+        pointToLayer: function(feature, latlng) {
+          const fold = feature.properties && feature.properties.fold != null ? Number(feature.properties.fold) : 0;
+          const label = feature.properties && feature.properties.label != null ? Number(feature.properties.label) : 0;
+          const color = CV_FOLD_COLORS[Math.min(Math.max(fold, 0), CV_FOLD_COLORS.length - 1)];
+          const isCamp = label === 1;
+          return L.circleMarker(latlng, {
+            radius: isCamp ? 7 : 4,
+            fillColor: color,
+            color: isCamp ? '#111' : '#555',
+            weight: isCamp ? 2 : 1,
+            fillOpacity: 0.85
+          });
+        },
+        onEachFeature: function(feature, layer) {
+          const p = feature.properties || {};
+          layer.bindPopup('Fold ' + p.fold + ' (test set)<br/>label: ' + p.label + ' (camp=1)<br/>group: ' + p.group);
+        }
+      }).addTo(cvMinimap);
+      const b = cvMinimapLayer.getBounds();
+      if (b.isValid()) cvMinimap.fitBounds(b, { padding: [24, 24], maxZoom: 12 });
+    }
+
     function renderCvResults(data) {
       const summaryEl = document.getElementById('cv_summary');
       const tableWrap = document.getElementById('cv_table_wrap');
@@ -542,12 +598,22 @@
 
       const s = data.summary || {};
       const m = (s.metrics || {});
+      let balanceHtml = '';
+      if (s.fold_balance && s.fold_balance.length) {
+        balanceHtml = '<div style="margin-top:8px;font-size:12px;"><strong>Test-set balance per fold:</strong> ';
+        balanceHtml += s.fold_balance.map(function(fb) {
+          return 'F' + fb.fold + ': ' + fb.n_camp + ' camp / ' + fb.n_non_camp + ' non';
+        }).join(' · ');
+        balanceHtml += '</div>';
+      }
       summaryEl.innerHTML =
         '<div style="padding:10px;border:1px solid #ddd;border-radius:6px;background:#fafafa;max-width:900px;">' +
-          '<div style="font-weight:600;margin-bottom:6px;">Summary (5 folds)</div>' +
-          '<div class="hint" style="margin:0;">Rows used: <code>' + (s.n_rows ?? '—') + '</code>' +
-          (s.dropped_nan_rows ? (' · Dropped NaN rows: <code>' + s.dropped_nan_rows + '</code>') : '') +
-          ' · Threshold mode: <code>' + (s.threshold_mode || 'auto') + '</code></div>' +
+          '<div style="font-weight:600;margin-bottom:6px;">Summary (5 folds, stratified spatial)</div>' +
+          '<div class="hint" style="margin:0;">Rows: <code>' + (s.n_rows ?? '—') + '</code>' +
+          (s.dropped_nan_rows != null ? (' · Dropped NaN: <code>' + s.dropped_nan_rows + '</code>') : '') +
+          (s.n_spatial_groups != null ? (' · Spatial groups: <code>' + s.n_spatial_groups + '</code>') : '') +
+          ' · Threshold: <code>' + (s.threshold_mode || 'auto') + '</code></div>' +
+          balanceHtml +
           '<div style="margin-top:8px;font-family:monospace;font-size:12px;line-height:1.55;">' +
             'accuracy: ' + fmtMeanStd(m.accuracy) + '<br/>' +
             'balanced_accuracy: ' + fmtMeanStd(m.balanced_accuracy) + '<br/>' +
@@ -558,10 +624,12 @@
           '</div>' +
         '</div>';
 
+      if (data.fold_geojson) renderCvFoldMap(data.fold_geojson);
+
       const folds = data.folds || [];
       let html = '<table class="confusion-matrix" style="width:100%;max-width:900px;">' +
         '<thead><tr>' +
-          '<th>Fold (held-out blob)</th>' +
+          '<th>Fold</th>' +
           '<th>n camp</th><th>n non-camp</th>' +
           '<th>accuracy</th><th>bal_acc</th><th>auc</th>' +
           '<th>f1_camp</th><th>prec_camp</th><th>rec_camp</th>' +
@@ -587,7 +655,7 @@
         '</tr>';
       });
       html += '</tbody></table>';
-      html += '<p class="hint" style="max-width:900px;">Note: “Fold” is the K-Means blob id (0–4). The blobs are determined from your lon/lat and seed 42; ids are arbitrary labels.</p>';
+      html += '<p class="hint" style="max-width:900px;">Each fold’s test set is one fifth of the data, built from spatial groups so camp/non-camp counts stay similar across folds.</p>';
       tableWrap.innerHTML = html;
     }
 

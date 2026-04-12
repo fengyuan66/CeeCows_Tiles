@@ -1,0 +1,8 @@
+{
+  "threshold": 0.5,
+  "width": 5120,
+  "height": 5120,
+  "crs": "EPSG:4326",
+  "candidate_count": 759,
+  "n_feature_bands": 41
+}
