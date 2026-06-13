@@ -24,6 +24,7 @@ from werkzeug.exceptions import RequestEntityTooLarge
 
 # Paths relative to this file
 SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPT_DIR.parent
 UPLOADS_DIR = SCRIPT_DIR / "uploads"
 OUTPUTS_DIR = SCRIPT_DIR / "outputs"
 SCAN_RESULTS_DIR = OUTPUTS_DIR / "scan_results"
@@ -99,6 +100,120 @@ def index():
     r.headers["Pragma"] = "no-cache"
     r.headers["Expires"] = "0"
     return r
+
+
+def _rel_to_script(path: Path | None) -> str | None:
+    """Return path relative to SCRIPT_DIR when possible for download links."""
+    if path is None:
+        return None
+    try:
+        return str(path.relative_to(SCRIPT_DIR))
+    except ValueError:
+        return str(path)
+
+
+def _latest_file(*paths: Path) -> Path | None:
+    """Newest existing file from a list of candidates."""
+    existing = [p for p in paths if p and p.is_file()]
+    if not existing:
+        return None
+    return max(existing, key=lambda p: p.stat().st_mtime)
+
+
+def _recent_run_dirs(root: Path, limit: int = 5) -> list[dict]:
+    """Most recent run directories under a root, including key output files when present."""
+    if not root.is_dir():
+        return []
+    dirs = [p for p in root.iterdir() if p.is_dir()]
+    dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    runs = []
+    for d in dirs[:limit]:
+        runs.append(
+            {
+                "name": d.name,
+                "path": _rel_to_script(d),
+                "updated_at": int(d.stat().st_mtime),
+                "combined_csv": _rel_to_script(d / "combined_results.csv") if (d / "combined_results.csv").is_file() else None,
+                "combined_geojson": _rel_to_script(d / "combined_results.geojson") if (d / "combined_results.geojson").is_file() else None,
+                "scored_grid_csv": _rel_to_script(d / "scored_grid.csv") if (d / "scored_grid.csv").is_file() else None,
+                "scored_grid_geojson": _rel_to_script(d / "scored_grid.geojson") if (d / "scored_grid.geojson").is_file() else None,
+                "top_candidates_csv": _rel_to_script(d / "top_candidates.csv") if (d / "top_candidates.csv").is_file() else None,
+                "top_candidates_geojson": _rel_to_script(d / "top_candidates.geojson") if (d / "top_candidates.geojson").is_file() else None,
+                "detected_camps_csv": _rel_to_script(d / "detected_camps.csv") if (d / "detected_camps.csv").is_file() else None,
+                "camp_zones_geojson": _rel_to_script(d / "combined_camp_zones.geojson") if (d / "combined_camp_zones.geojson").is_file() else None,
+                "p_camp_tif": _rel_to_script(d / "p_camp.tif") if (d / "p_camp.tif").is_file() else None,
+                "candidates_geojson": _rel_to_script(d / "candidates.geojson") if (d / "candidates.geojson").is_file() else None,
+            }
+        )
+    return runs
+
+
+@app.route("/pipeline_state")
+def pipeline_state():
+    """UI bootstrap: what is already trained, latest outputs, and quick links."""
+    metrics_path = OUTPUTS_DIR / "train_metrics.json"
+    model_path = OUTPUTS_DIR / "random_forest_model.joblib"
+    columns_path = OUTPUTS_DIR / "feature_columns.json"
+    feature_importances_path = OUTPUTS_DIR / "feature_importances.csv"
+    latest_scan_csv = _latest_file(
+        SCAN_RESULTS_DIR / "scored_grid.csv",
+        *SCAN_RESULTS_DIR.glob("run_*/scored_grid.csv"),
+    )
+    latest_scan_geojson = _latest_file(
+        SCAN_RESULTS_DIR / "scored_grid.geojson",
+        *SCAN_RESULTS_DIR.glob("run_*/scored_grid.geojson"),
+    )
+    latest_top_candidates = _latest_file(
+        SCAN_RESULTS_DIR / "top_candidates.csv",
+        *SCAN_RESULTS_DIR.glob("run_*/top_candidates.csv"),
+    )
+    metrics = None
+    if metrics_path.is_file():
+        try:
+            metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+        except Exception:
+            metrics = None
+
+    return jsonify(
+        {
+            "ok": True,
+            "project": os.environ.get("EARTHENGINE_PROJECT")
+            or os.environ.get("GOOGLE_CLOUD_PROJECT")
+            or DEFAULT_EE_PROJECT,
+            "training": {
+                "has_model": model_path.is_file(),
+                "has_feature_columns": columns_path.is_file(),
+                "has_feature_importances": feature_importances_path.is_file(),
+                "metrics": metrics,
+                "artifacts": {
+                    "model": _rel_to_script(model_path) if model_path.is_file() else None,
+                    "feature_columns": _rel_to_script(columns_path) if columns_path.is_file() else None,
+                    "feature_importances": _rel_to_script(feature_importances_path) if feature_importances_path.is_file() else None,
+                    "metrics": _rel_to_script(metrics_path) if metrics_path.is_file() else None,
+                },
+            },
+            "testing": {
+                "latest_score_csv": _rel_to_script(latest_scan_csv),
+                "latest_score_geojson": _rel_to_script(latest_scan_geojson),
+                "latest_top_candidates_csv": _rel_to_script(latest_top_candidates),
+                "recent_single_runs": _recent_run_dirs(SCAN_RESULTS_DIR, limit=4),
+                "recent_country_runs": _recent_run_dirs(OUTPUTS_DIR / "country_scan", limit=4),
+                "recent_raster_runs": _recent_run_dirs(OUTPUTS_DIR / "raster_scan", limit=4),
+            },
+            "collection": {
+                "docs": {
+                    "run_guide": "python/RUN.md",
+                    "gee_readme": "gee/README.md",
+                    "survey_footprints": "Docs/survey_footprints.md",
+                },
+                "scripts": {
+                    "training_extraction": "gee/01_training_data_extraction.js",
+                    "scan_aoi": "gee/03_scan_aoi.js",
+                    "export_feature_raster": "gee/04_export_feature_raster.js",
+                },
+            },
+        }
+    )
 
 
 @app.route("/train", methods=["POST"])
@@ -1264,16 +1379,23 @@ def raster_preview_pcamp_png():
 
 @app.route("/download")
 def download():
-    """Serve a file from the project (outputs or uploads). Path must be under SCRIPT_DIR."""
+    """Serve a file from the repo or python app subtree."""
     path = request.args.get("path", "")
     if not path:
         return "Missing path", 400
-    # Resolve relative to SCRIPT_DIR so we don't escape the project
-    p = (SCRIPT_DIR / path).resolve()
-    try:
-        p.relative_to(SCRIPT_DIR)
-    except ValueError:
-        return "Forbidden", 403
+    p_script = (SCRIPT_DIR / path).resolve()
+    p_root = (PROJECT_ROOT / path).resolve()
+    p = None
+    for candidate in (p_script, p_root):
+        try:
+            candidate.relative_to(PROJECT_ROOT)
+        except ValueError:
+            continue
+        if candidate.is_file():
+            p = candidate
+            break
+    if p is None:
+        return "Not found", 404
     if not p.is_file():
         return "Not found", 404
     return send_from_directory(p.parent, p.name, as_attachment=True)
